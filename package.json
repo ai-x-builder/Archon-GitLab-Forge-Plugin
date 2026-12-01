@@ -1,0 +1,10 @@
+{
+  "name": "archon-forge-gitlab",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun --no-env-file build.js",
+    "test": "bun --no-env-file test"
+  }
+}

@@ -1,0 +1,326 @@
+import { expect, test } from 'bun:test';
+import { join, resolve } from 'node:path';
+import { ForgeFailure, GitLabClient } from '../src/client.js';
+import { issueHandlers } from '../src/issues.js';
+
+const source = resolve(process.env.ARCHON_SOURCE ?? join(import.meta.dir, '../../Archon'));
+const { contentDigest, forgeResponseSchema } = await import(
+  join(source, 'packages/forge/src/operations.ts')
+);
+const { matchesForgeOperationResponse } = await import(
+  join(source, 'packages/forge/src/response-match.ts')
+);
+
+const repo = { host: 'gitlab.example', path: 'group/subgroup/project' };
+const metadata = {
+  name: 'gitlab',
+  version: '0.1.0',
+  forge: 'gitlab',
+  protocol: 1,
+  hosts: [repo.host],
+  capabilities: Object.keys(issueHandlers),
+  token_env: [],
+};
+const ref = { repo, number: 17 };
+const issue = { kind: 'issue', ref };
+const issuesPath = '/api/v4/projects/group%2Fsubgroup%2Fproject/issues';
+const itemPath = issuesPath + '/17';
+const notesPath = itemPath + '/notes';
+const labelsPath = '/api/v4/projects/group%2Fsubgroup%2Fproject/labels';
+const user = { id: 1, username: 'operator' };
+const webUrl = 'https://gitlab.example/group/subgroup/project/-/issues/17';
+
+function issueData(fields = {}) {
+  return {
+    iid: 17,
+    state: 'opened',
+    web_url: webUrl,
+    description: '',
+    title: 'Problem',
+    labels: [],
+    author: user,
+    ...fields,
+  };
+}
+
+function fixture(handle) {
+  return new GitLabClient({
+    host: repo.host,
+    origin: 'https://' + repo.host,
+    token: 'placeholder',
+    async fetchImpl(url, options) {
+      const next = handle(
+        options.method,
+        url,
+        options.body === undefined ? null : JSON.parse(options.body),
+      );
+      if (next instanceof Response) return next;
+      return Response.json(next);
+    },
+  });
+}
+
+async function call(client, op, args) {
+  const operationId = 'issue-fixture';
+  const request = { operationId, op, ...args };
+  const value = await issueHandlers[op](client, request);
+  const response = forgeResponseSchema.parse({ operationId, ok: true, result: { op, value } });
+  expect(matchesForgeOperationResponse(request, response, metadata, repo.host)).toBe(true);
+  return value;
+}
+
+test('creates an issue once and independently verifies its marked description', async () => {
+  const marker = '<!-- archon-create:item -->';
+  const body = marker + '\nProblem';
+  let stored = null;
+  let posts = 0;
+  const client = fixture((method, url, json) => {
+    if (url.pathname === issuesPath && method === 'GET') {
+      expect(url.searchParams.get('scope')).toBe('all');
+      return stored ? [stored] : [];
+    }
+    if (url.pathname === issuesPath && method === 'POST') {
+      posts++;
+      expect(json).toEqual({ title: 'Problem', description: body });
+      stored = issueData({ description: json.description });
+      return stored;
+    }
+    if (url.pathname === itemPath && method === 'GET' && stored) return stored;
+    throw new Error('Unexpected API request');
+  });
+  const args = { repo, title: 'Problem', marker, body };
+  expect(await call(client, 'workitem.create', args)).toMatchObject({
+    changed: true,
+    markerDigest: contentDigest(marker),
+    bodyDigest: contentDigest(body),
+  });
+  expect(await call(client, 'workitem.create', args)).toMatchObject({ changed: false });
+  expect(posts).toBe(1);
+});
+
+test('applies label deltas without overwriting concurrent labels', async () => {
+  let storedLabels = ['keep'];
+  const client = fixture((method, url, json) => {
+    if (url.pathname === labelsPath && method === 'GET') return [{ name: 'queue' }];
+    if (url.pathname === itemPath && method === 'GET') return issueData({ labels: storedLabels });
+    if (url.pathname === itemPath && method === 'PUT') {
+      expect(json).toEqual({ add_labels: 'queue' });
+      storedLabels = [...storedLabels, 'concurrent', 'queue'];
+      return issueData({ labels: storedLabels });
+    }
+    throw new Error('Unexpected API request');
+  });
+  expect(await call(client, 'workitem.label.add', { subject: issue, name: 'queue' })).toMatchObject(
+    {
+      labels: ['keep', 'concurrent', 'queue'],
+    },
+  );
+});
+
+test('stores, reads back, and idempotently reuses a close reason on the same closure', async () => {
+  const closed = { state: 'closed', closed_at: '2026-11-25T00:00:01Z', closed_by: user };
+  let state = {};
+  const notes = [];
+  const writes = [];
+  const client = fixture((method, url, json) => {
+    if (url.pathname === itemPath && method === 'GET') return issueData(state);
+    if (url.pathname === '/api/v4/user' && method === 'GET') return user;
+    if (url.pathname === itemPath && method === 'PUT') {
+      expect(json).toEqual({ state_event: 'close' });
+      writes.push('close');
+      state = closed;
+      return issueData(state);
+    }
+    if (url.pathname === notesPath && method === 'GET') return notes;
+    if (url.pathname === notesPath && method === 'POST') {
+      writes.push('reason');
+      const note = { id: 30, author: user, body: json.body };
+      notes.push(note);
+      return note;
+    }
+    if (url.pathname === notesPath + '/30' && method === 'GET') return notes[0];
+    throw new Error('Unexpected API request');
+  });
+  expect(await call(client, 'workitem.close', { ref, reason: 'duplicate' })).toMatchObject({
+    changed: true,
+    reason: 'duplicate',
+    workitem: { state: 'closed' },
+  });
+  expect(await call(client, 'workitem.close', { ref, reason: 'duplicate' })).toMatchObject({
+    changed: false,
+    reason: 'duplicate',
+  });
+  await expect(call(client, 'workitem.close', { ref, reason: 'completed' })).rejects.toMatchObject({
+    kind: 'conflict',
+    outcome: 'refused',
+  });
+  state = { ...closed, closed_at: '2026-11-25T00:00:03Z' };
+  await expect(call(client, 'workitem.close', { ref, reason: 'duplicate' })).rejects.toMatchObject({
+    kind: 'conflict',
+    outcome: 'refused',
+  });
+  expect(writes).toEqual(['close', 'reason']);
+});
+
+test('reports reconciliation when an acknowledged issue edit cannot be read back', async () => {
+  const client = fixture((method, url) => {
+    expect(url.pathname).toBe(itemPath);
+    if (method === 'PUT') return issueData({ description: 'Written' });
+    return issueData({ description: 'Unchanged' });
+  });
+  await expect(call(client, 'workitem.edit-body', { ref, body: 'Written' })).rejects.toMatchObject({
+    name: 'ForgeFailure',
+    outcome: 'verification_failed',
+    mutation: { leaveBehind: 'the GitLab issue description may have changed' },
+  });
+});
+
+test('rejects quick actions and lossy note bodies before reaching GitLab', async () => {
+  const marker = '<!-- marker -->';
+  const client = fixture(() => {
+    throw new Error('The malformed request should be refused before GitLab access');
+  });
+  const closeRequest = { subject: issue, marker, body: marker + '\n /close' };
+  await expect(call(client, 'workitem.comment.upsert', closeRequest)).rejects.toMatchObject({
+    kind: 'invalid_request',
+    outcome: 'refused',
+  });
+  const trailingNewline = { subject: issue, marker, body: marker + '\nComment\n' };
+  await expect(call(client, 'workitem.comment.upsert', trailingNewline)).rejects.toBeInstanceOf(
+    ForgeFailure,
+  );
+});
+
+test('decodes qualified plain-text source files and rejects an unproven revision', async () => {
+  const path = 'src/example.js';
+  let commit = 'a'.repeat(40);
+  const revision = commit;
+  const client = fixture((method, url) => {
+    expect(method).toBe('GET');
+    expect(url.pathname).toBe(
+      '/api/v4/projects/group%2Fsubgroup%2Fproject/repository/files/src%2Fexample.js',
+    );
+    expect(url.searchParams.get('ref')).toBe(revision);
+    return {
+      file_path: path,
+      commit_id: commit,
+      encoding: 'base64',
+      content: Buffer.from('文件').toString('base64'),
+    };
+  });
+  expect(await call(client, 'repo.file', { repo, path, revision })).toMatchObject({ text: '文件' });
+  commit = 'b'.repeat(40);
+  await expect(call(client, 'repo.file', { repo, path, revision })).rejects.toMatchObject({
+    kind: 'invalid_response',
+  });
+});
+
+test('lists user notes, then upserts the canonical note and independently reads it back', async () => {
+  const marker = '<!-- canonical -->';
+  const note = { id: 55, body: marker + '\nOld', author: user };
+  const notes = [note, { id: 56, body: 'closed', system: true }];
+  const body = marker + '\nNew';
+  const client = fixture((method, url, json) => {
+    if (url.pathname === itemPath && method === 'GET') return issueData();
+    if (url.pathname === notesPath && method === 'GET') return notes;
+    if (url.pathname === notesPath + '/55' && method === 'GET') return note;
+    if (url.pathname === notesPath + '/55' && method === 'PUT') {
+      expect(json).toEqual({ body });
+      note.body = json.body;
+      return note;
+    }
+    throw new Error('Unexpected API request');
+  });
+  const listed = await call(client, 'workitem.comments', { subject: issue });
+  expect(listed.comments).toEqual([
+    {
+      id: '55',
+      url: webUrl + '#note_55',
+      body: marker + '\nOld',
+      author: { host: repo.host, id: '1', login: user.username },
+    },
+  ]);
+  const args = { subject: issue, marker, body };
+  expect(await call(client, 'workitem.comment.upsert', args)).toMatchObject({
+    changed: true,
+    comment: { bodyDigest: contentDigest(body) },
+  });
+  expect(await call(client, 'workitem.comment.upsert', args)).toMatchObject({ changed: false });
+});
+
+test('lists labels, ensures a label by name, and removes exactly one Issue label', async () => {
+  const label = { id: 5, name: 'planned', color: '#FF0000', description: 'Roadmap' };
+  const args = { repo, name: label.name, color: 'ff0000', description: label.description };
+  const stored = [];
+  let itemLabels = [label.name, 'keep'];
+  const client = fixture((method, url, json) => {
+    if (url.pathname === labelsPath && method === 'GET') return stored;
+    if (url.pathname === labelsPath && method === 'POST') {
+      expect(json).toEqual({ name: label.name, color: '#ff0000', description: label.description });
+      stored.push(label);
+      return label;
+    }
+    if (url.pathname === labelsPath + '/5' && method === 'GET') return label;
+    if (url.pathname === itemPath && method === 'GET') return issueData({ labels: itemLabels });
+    if (url.pathname === itemPath && method === 'PUT') {
+      expect(json).toEqual({ remove_labels: 'planned' });
+      itemLabels = itemLabels.filter((name) => name !== 'planned');
+      return issueData({ labels: itemLabels });
+    }
+    throw new Error('Unexpected API request');
+  });
+  expect(await call(client, 'repo.label.ensure', args)).toMatchObject({
+    changed: true,
+    label: {
+      name: label.name,
+      color: 'ff0000',
+      descriptionDigest: contentDigest(label.description),
+    },
+  });
+  expect(await call(client, 'repo.labels.list', { repo })).toEqual({
+    repo,
+    labels: [{ name: label.name }],
+  });
+  expect(await call(client, 'repo.label.ensure', args)).toMatchObject({ changed: false });
+  expect(
+    await call(client, 'workitem.label.remove', { subject: issue, name: 'planned' }),
+  ).toMatchObject({
+    changed: true,
+    labels: ['keep'],
+  });
+});
+
+test('normalizes the Issue and MR search result and includes merged items as closed', async () => {
+  const mrPath = '/api/v4/projects/group%2Fsubgroup%2Fproject/merge_requests';
+  const closed = '2026-11-24T00:00:02Z';
+  const merged = '2026-11-25T00:00:01Z';
+  const client = fixture((method, url) => {
+    expect(method).toBe('GET');
+    expect(url.searchParams.get('search')).toBe('Problem');
+    if (url.pathname === issuesPath && url.searchParams.get('state') === 'closed') {
+      return [issueData({ state: 'closed', updated_at: closed })];
+    }
+    if (url.pathname === mrPath && url.searchParams.get('state') === 'closed') return [];
+    if (url.pathname === mrPath && url.searchParams.get('state') === 'merged') {
+      return [
+        issueData({
+          iid: 18,
+          state: 'merged',
+          updated_at: merged,
+          web_url: 'https://gitlab.example/group/subgroup/project/-/merge_requests/18',
+        }),
+      ];
+    }
+    throw new Error('Unexpected API request');
+  });
+  const result = await call(client, 'workitem.search', {
+    repo,
+    state: 'closed',
+    text: 'Problem',
+    limit: 1,
+  });
+  expect(result).toMatchObject({
+    items: [{ kind: 'pr', state: 'closed', updatedAt: merged }],
+    truncated: true,
+  });
+});

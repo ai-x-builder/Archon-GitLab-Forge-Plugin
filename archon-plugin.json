@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "kind": "forge",
+  "name": "forge-gitlab",
+  "description": "Archon Forge protocol adapter for GitLab.com and self-managed GitLab.",
+  "executable": "archon-forge-gitlab"
+}
