@@ -101,8 +101,8 @@ Quick Actions in submitted Markdown. Operations that only accept text reject
 such lines before sending the text. Notes that GitLab would normalize are refused
 before submission to preserve Archon's exact content verification.
 
-Concurrent plugin processes sharing a user home coordinate issue creation
-and marked comments through SQLite locks in
+Concurrent plugin processes sharing a user home coordinate issue creation,
+issue closure, and marked comments through SQLite locks in
 `~/.cache/archon-forge-gitlab/marker-locks`. The directory must be writable.
 Workers on separate machines or with separate homes
 can still race. If verification reports duplicate markers, inspect the matching

@@ -271,10 +271,17 @@ test('stores, reads back, and idempotently reuses a close reason on the same clo
     if (url.pathname === notesPath + '/30' && method === 'GET') return notes[0];
     throw new Error('Unexpected API request');
   });
-  expect(await call(client, 'workitem.close', { ref, reason: 'duplicate' })).toMatchObject({
-    changed: true,
-    reason: 'duplicate',
-    workitem: { state: 'closed' },
+  const [first, competing] = await Promise.allSettled([
+    call(client, 'workitem.close', { ref, reason: 'duplicate' }),
+    call(client, 'workitem.close', { ref, reason: 'completed' }),
+  ]);
+  expect(first).toMatchObject({
+    status: 'fulfilled',
+    value: { changed: true, reason: 'duplicate', workitem: { state: 'closed' } },
+  });
+  expect(competing).toMatchObject({
+    status: 'rejected',
+    reason: { kind: 'conflict', outcome: 'refused' },
   });
   expect(await call(client, 'workitem.close', { ref, reason: 'duplicate' })).toMatchObject({
     changed: false,

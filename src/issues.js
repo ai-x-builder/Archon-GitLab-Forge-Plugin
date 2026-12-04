@@ -334,19 +334,34 @@ function closeNote(marker, reason) {
   return marker + '\n\nArchon issue close reason: ' + reason;
 }
 
+async function closeReasonNote(client, path, closer, marker) {
+  const notes = await listNotes(client, path);
+  const matches = notes.filter(
+    (note) => note.author?.id === closer && firstLine(text(note.body, 'note body')) === marker,
+  );
+  if (matches.length > 1) {
+    throw new ForgeFailure('conflict', 'Multiple GitLab notes describe this issue close');
+  }
+  return matches[0];
+}
+
 async function closeIssue(client, { ref, reason }) {
   if (!closeReasons.has(reason)) {
     throw new ForgeFailure('invalid_request', 'Unsupported GitLab issue close reason');
   }
   const subject = { kind: 'issue', ref };
+  return withMarkerLock(client, ref.repo, subjectPath(client, subject), 'close', () =>
+    closeWithReason(client, subject, reason),
+  );
+}
+
+async function closeWithReason(client, subject, reason) {
+  const { ref } = subject;
   const before = await readSubject(client, subject);
   if (before.record.state === 'closed') {
     const { closer, marker } = checkedClosedIssue(before);
-    const notes = await listNotes(client, before.path);
-    const matches = notes.filter(
-      (note) => note.author?.id === closer && firstLine(text(note.body, 'note body')) === marker,
-    );
-    if (matches.length !== 1 || matches[0].body !== closeNote(marker, reason)) {
+    const note = await closeReasonNote(client, before.path, closer, marker);
+    if (note?.body !== closeNote(marker, reason)) {
       throw new ForgeFailure(
         'conflict',
         'GitLab issue is already closed with a different or unverified reason',
@@ -381,20 +396,17 @@ async function closeIssue(client, { ref, reason }) {
       }
       const body = closeNote(marker, reason);
       const path = closed.path + '/notes';
-      const notes = await listNotes(client, closed.path);
-      const matching = notes.filter(
-        (note) => note.author?.id === closer && firstLine(text(note.body, 'note body')) === marker,
-      );
-      if (matching.length > 1 || (matching.length && matching[0].body !== body)) {
+      const existing = await closeReasonNote(client, closed.path, closer, marker);
+      if (existing && existing.body !== body) {
         throw new ForgeFailure('conflict', 'GitLab notes disagree about the issue close reason');
       }
 
-      const note = matching[0] ?? (await client.write('POST', path, { body }));
-      const observedNote = await client.get(path + '/' + id(note.id));
+      const note = existing ?? (await client.write('POST', path, { body }));
+      const noteId = id(note.id);
+      const observedNote = await closeReasonNote(client, closed.path, closer, marker);
       const observedIssue = await readSubject(client, subject);
       if (
-        observedNote.id !== note.id ||
-        observedNote.author?.id !== closer ||
+        observedNote?.id !== noteId ||
         observedNote.body !== body ||
         checkedClosedIssue(observedIssue).marker !== marker
       ) {
