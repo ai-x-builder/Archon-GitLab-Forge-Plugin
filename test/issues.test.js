@@ -55,6 +55,7 @@ function fixture(handle) {
         options.method,
         url,
         options.body === undefined ? null : JSON.parse(options.body),
+        options,
       );
       if (next instanceof Response) return next;
       return Response.json(next);
@@ -261,6 +262,176 @@ test('applies label deltas without overwriting concurrent labels', async () => {
       labels: ['keep', 'concurrent', 'queue'],
     },
   );
+});
+
+test('refuses a scoped label addition that would remove another label', async () => {
+  const current = ['priority::low', 'keep'];
+  let writes = 0;
+  const client = fixture((method, url) => {
+    if (url.pathname === itemPath && method === 'GET') return issueData({ labels: current });
+    if (url.pathname === labelsPath) return [{ name: 'priority::high' }];
+    if (url.pathname === '/api/graphql') return scopedLabelsResponse(true);
+    if (url.pathname === itemPath && method === 'PUT') {
+      writes++;
+      // GitLab replaces the existing label when the new label shares its scope.
+      current.splice(0, 1, 'priority::high');
+      return issueData({ labels: current });
+    }
+    throw new Error('Unexpected API request');
+  });
+  await expect(call(client, 'workitem.label.add', { subject: issue, name: 'priority::high' }))
+    .rejects.toMatchObject({ kind: 'conflict', outcome: 'refused' });
+  expect(current).toEqual(['priority::low', 'keep']);
+  expect(writes).toBe(0);
+});
+
+function scopedLabelsResponse(enabled) {
+  return {
+    data: {
+      project: {
+        id: 'gid://gitlab/Project/17',
+        fullPath: repo.path,
+        workItemTypes: {
+          nodes: [{
+            widgetDefinitions: [{
+              __typename: 'WorkItemWidgetDefinitionLabels',
+              allowsScopedLabels: enabled,
+            }],
+          }],
+        },
+      },
+    },
+  };
+}
+
+function scopedLabelFixture({ name, current, settings, version, onPut }) {
+  const requests = [];
+  const client = fixture((method, url, body, options) => {
+    requests.push(method + ' ' + url.pathname);
+    if (url.pathname === itemPath && method === 'GET') {
+      return issueData({ project_id: 17, labels: current });
+    }
+    if (url.pathname === labelsPath && method === 'GET') return [{ name }];
+    if (url.pathname === '/api/graphql' && settings) {
+      expect(method).toBe('GET');
+      expect(url.origin).toBe('https://' + repo.host);
+      expect(JSON.parse(url.searchParams.get('variables'))).toEqual({ path: repo.path });
+      expect(url.searchParams.get('query')).toContain('allowsScopedLabels');
+      expect(url.href).not.toContain('placeholder');
+      expect(options.headers.Authorization).toBe('Bearer placeholder');
+      expect(options.redirect).toBe('manual');
+      expect(options.signal).toBe(client.deadline);
+      return settings();
+    }
+    if (url.pathname === '/api/v4/version' && version) return version;
+    if (url.pathname === itemPath && method === 'PUT' && onPut) {
+      onPut(current, body);
+      return issueData({ labels: current });
+    }
+    throw new Error('Unexpected API request: ' + method + ' ' + url.pathname);
+  });
+  return { client, requests };
+}
+
+test('an enabled scope cannot evict a label assigned after the item was read', async () => {
+  const name = 'team::frontend::ready';
+  const current = ['team::backend::ready', 'Team::frontend::review'];
+  const { client, requests } = scopedLabelFixture({
+    name, current,
+    settings: () => {
+      current.push('team::frontend::review');
+      return scopedLabelsResponse(true);
+    },
+  });
+  await expect(call(client, 'workitem.label.add', { subject: issue, name }))
+    .rejects.toMatchObject({ kind: 'unsupported_op', outcome: 'refused' });
+  expect(current).toContain('team::frontend::review');
+  expect(requests).not.toContain('PUT ' + itemPath);
+});
+
+for (const ce of [false, true]) {
+  test('double-colon labels coexist with scoped labels disabled by ' + (ce ? 'edition' : 'project settings'), async () => {
+    const name = 'priority::high';
+    const current = ['priority::low', 'keep'];
+    const { client, requests } = scopedLabelFixture({
+      name, current,
+      settings: () => ce ? { errors: [{ message: 'Unknown type' }] } : scopedLabelsResponse(false),
+      version: ce ? { enterprise: false } : undefined,
+      onPut: (labels, body) => labels.push(body.add_labels),
+    });
+    expect(await call(client, 'workitem.label.add', { subject: issue, name }))
+      .toMatchObject({ changed: true, labels: ['priority::low', 'keep', name] });
+    expect(requests.includes('GET /api/v4/version')).toBe(ce);
+  });
+}
+
+test('detects loss of an existing same-scope label on read-back', async () => {
+  const name = 'priority::high';
+  const { client } = scopedLabelFixture({
+    name, current: ['priority::low'], settings: () => scopedLabelsResponse(false),
+    onPut: (labels) => labels.splice(0, 1, name),
+  });
+  await expect(call(client, 'workitem.label.add', { subject: issue, name }))
+    .rejects.toMatchObject({ outcome: 'verification_failed' });
+});
+
+test('a scoped no-op or removal needs no project capability query', async () => {
+  const name = 'priority::high';
+  const { client, requests } = scopedLabelFixture({
+    name, current: [name, 'keep'], onPut: (labels, body) => {
+      expect(body).toEqual({ remove_labels: name });
+      labels.splice(labels.indexOf(name), 1);
+    },
+  });
+  expect(await call(client, 'workitem.label.add', { subject: issue, name }))
+    .toMatchObject({ changed: false });
+  expect(await call(client, 'workitem.label.remove', { subject: issue, name }))
+    .toMatchObject({ changed: true, labels: ['keep'] });
+  expect(requests).not.toContain('GET /api/graphql');
+  expect(requests).not.toContain('GET /api/v4/version');
+});
+
+test('unknown, ambiguous or partial capability evidence cannot authorize a scoped add', async () => {
+  const wrongProject = scopedLabelsResponse(false);
+  wrongProject.data.project.fullPath = 'another/project';
+  const wrongId = scopedLabelsResponse(false);
+  wrongId.data.project.id = 'gid://gitlab/Project/18';
+  const ambiguous = scopedLabelsResponse(false);
+  ambiguous.data.project.workItemTypes.nodes[0].widgetDefinitions.push({
+    __typename: 'WorkItemWidgetDefinitionLabels', allowsScopedLabels: true,
+  });
+  const name = 'priority::high';
+  for (const result of [
+    { errors: [{ message: 'Unknown type' }] },
+    { ...scopedLabelsResponse(false), errors: [{ message: 'Partial result' }] },
+    scopedLabelsResponse('false'), wrongProject, wrongId, ambiguous,
+  ]) {
+    const { client, requests } = scopedLabelFixture({
+      name, current: [], settings: () => result, version: { enterprise: true },
+    });
+    await expect(call(client, 'workitem.label.add', { subject: issue, name }))
+      .rejects.toMatchObject({ outcome: 'refused' });
+    expect(requests).not.toContain('PUT ' + itemPath);
+  }
+});
+
+test('a disabled GraphQL route can fall back to CE while transient failures stay retryable', async () => {
+  const name = 'priority::high';
+  for (const status of [403, 405, 429, 503]) {
+    const { client, requests } = scopedLabelFixture({
+      name, current: [], settings: () => new Response(null, { status }), version: { enterprise: false },
+      onPut: (labels) => labels.push(name),
+    });
+    const add = call(client, 'workitem.label.add', { subject: issue, name });
+    if (status === 403 || status === 405) {
+      expect(await add).toMatchObject({ changed: true, labels: [name] });
+      expect(requests).toContain('GET /api/v4/version');
+    } else {
+      await expect(add).rejects.toMatchObject({ status, outcome: 'refused' });
+      expect(requests).not.toContain('GET /api/v4/version');
+      expect(requests).not.toContain('PUT ' + itemPath);
+    }
+  }
 });
 
 test('stores, reads back, and idempotently reuses a close reason on the same closure', async () => {

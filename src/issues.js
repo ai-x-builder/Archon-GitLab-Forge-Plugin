@@ -481,6 +481,59 @@ async function ensureLabel(client, { repo, name, color, description }) {
   });
 }
 
+function labelScope(name) {
+  const separator = name.lastIndexOf('::');
+  return separator === -1 ? null : name.slice(0, separator);
+}
+
+async function scopedLabelsFromEdition(client) {
+  // Community Edition has no scoped-label replacement. Older EE projects
+  // can inherit licensing beyond their namespace's reported plan.
+  if ((await client.get('/version'))?.enterprise === false) return false;
+  throw new ForgeFailure(
+    'unsupported_op',
+    'GitLab could not confirm whether scoped labels are enabled',
+  );
+}
+
+async function projectAllowsScopedLabels(client, repo, expectedProjectId) {
+  let result;
+  try {
+    result = await client.projectLabelSettings(repo);
+  } catch (error) {
+    if (error instanceof ForgeFailure && [401, 403, 404, 405].includes(error.status)) {
+      return scopedLabelsFromEdition(client);
+    }
+    throw error;
+  }
+  const errors = result?.errors;
+  if (Array.isArray(errors) && errors.length > 0 && result.data == null) {
+    return scopedLabelsFromEdition(client);
+  }
+  const project = result?.data?.project;
+  const nodes = project?.workItemTypes?.nodes;
+  const widgets = Array.isArray(nodes) && nodes.length === 1 ? nodes[0]?.widgetDefinitions : null;
+  if (
+    (errors !== undefined && (!Array.isArray(errors) || errors.length > 0)) ||
+    typeof project?.fullPath !== 'string' ||
+    project.fullPath.toLowerCase() !== repo.path.toLowerCase() ||
+    typeof project.id !== 'string' ||
+    !/^gid:\/\/gitlab\/Project\/[1-9]\d*$/.test(project.id) ||
+    (expectedProjectId != null && project.id !== 'gid://gitlab/Project/' + id(expectedProjectId)) ||
+    !Array.isArray(widgets) ||
+    widgets.some((widget) => typeof widget?.__typename !== 'string')
+  ) {
+    throw invalid('GitLab did not return label settings for the requested project');
+  }
+  const settings = widgets.filter(
+    (widget) => widget.__typename === 'WorkItemWidgetDefinitionLabels',
+  );
+  if (settings.length !== 1 || typeof settings[0].allowsScopedLabels !== 'boolean') {
+    throw invalid('GitLab did not return an unambiguous scoped label setting');
+  }
+  return settings[0].allowsScopedLabels;
+}
+
 async function changeLabel(client, { subject, name }, adding) {
   if (typeof name !== 'string' || !name || name.trim() !== name || /[,\r\n]/.test(name)) {
     throw new ForgeFailure(
@@ -494,6 +547,8 @@ async function changeLabel(client, { subject, name }, adding) {
   if (current.includes(name) === adding) {
     return applied(subject.ref, false, { workitem: record, labels: current });
   }
+  const scope = adding ? labelScope(name) : null;
+  const peers = scope === null ? [] : current.filter((label) => labelScope(label) === scope);
   if (adding) {
     // GitLab's add_labels creates a project label if it does not exist.
     const { items } = await labels(client, subject.ref.repo);
@@ -503,6 +558,20 @@ async function changeLabel(client, { subject, name }, adding) {
         'The requested GitLab project or group label does not exist',
       );
     }
+    if (scope !== null && (await projectAllowsScopedLabels(client, subject.ref.repo, item.project_id))) {
+      if (peers.length) {
+        throw new ForgeFailure(
+          'conflict',
+          'Adding this GitLab label would replace another label in its scope',
+        );
+      }
+      // A competing writer can add a sibling after the pre-read. GitLab has
+      // no conditional label addition that preserves that sibling.
+      throw new ForgeFailure(
+        'unsupported_op',
+        'GitLab cannot atomically add this scoped label while preserving other labels',
+      );
+    }
   }
 
   // GitLab's delta endpoint preserves unrelated labels set by other clients.
@@ -510,7 +579,7 @@ async function changeLabel(client, { subject, name }, adding) {
   return readBack('the GitLab item label may have changed', async () => {
     const after = await readSubject(client, subject);
     const names = labelNames(after.item);
-    if (names.includes(name) !== adding) {
+    if (names.includes(name) !== adding || peers.some((label) => !names.includes(label))) {
       throw invalid('GitLab item read-back did not match the requested label change');
     }
     return applied(subject.ref, true, { workitem: after.record, labels: names });

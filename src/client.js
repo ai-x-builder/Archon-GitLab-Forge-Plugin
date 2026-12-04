@@ -1,6 +1,21 @@
 const PAGE_SIZE = 100;
 const MAX_PAGES = 1000;
 
+const projectLabelQuery = `query ProjectScopedLabels($path: ID!) {
+  project(fullPath: $path) {
+    id
+    fullPath
+    workItemTypes(name: ISSUE, first: 2) {
+      nodes {
+        widgetDefinitions {
+          __typename
+          ... on WorkItemWidgetDefinitionLabels { allowsScopedLabels }
+        }
+      }
+    }
+  }
+}`;
+
 export class ForgeFailure extends Error {
   constructor(kind, message, outcome = 'refused', options = {}) {
     super(message);
@@ -51,6 +66,19 @@ function failureForHttp(status, method) {
   return new ForgeFailure(kind, detail, outcome, { status });
 }
 
+async function responseJson(response, method) {
+  if (response.status === 204) return null;
+  try {
+    return await response.json();
+  } catch {
+    throw new ForgeFailure(
+      'invalid_response',
+      'GitLab returned an invalid or incomplete JSON response',
+      method === 'GET' ? 'refused' : 'verification_failed',
+    );
+  }
+}
+
 export class GitLabClient {
   constructor({ host, origin, token, fetchImpl = fetch }) {
     this.host = host.toLowerCase();
@@ -75,7 +103,7 @@ export class GitLabClient {
     return '/projects/' + encodeURIComponent(repo.path);
   }
 
-  async request(method, path, { query, body } = {}) {
+  async request(method, path, options) {
     if (
       !path.startsWith('/') ||
       /[\r\n?#\\]/.test(path) ||
@@ -83,6 +111,10 @@ export class GitLabClient {
     ) {
       throw new ForgeFailure('invalid_request', 'Invalid GitLab API route');
     }
+    return this.#fetchRoute(method, '/api/v4' + path, options);
+  }
+
+  async #fetchRoute(method, route, { query, body } = {}) {
     if (!this.token) {
       throw new ForgeFailure(
         'no_credential',
@@ -90,11 +122,14 @@ export class GitLabClient {
       );
     }
 
-    const url = new URL(this.origin + '/api/v4' + path);
+    const url = new URL(this.origin + route);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
-    const headers = { 'PRIVATE-TOKEN': this.token };
+    const headers =
+      route === '/api/graphql'
+        ? { Authorization: 'Bearer ' + this.token }
+        : { 'PRIVATE-TOKEN': this.token };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const data = body === undefined ? undefined : JSON.stringify(body);
 
@@ -123,17 +158,15 @@ export class GitLabClient {
   }
 
   async json(method, path, options) {
-    const response = await this.request(method, path, options);
-    if (response.status === 204) return null;
-    try {
-      return await response.json();
-    } catch {
-      throw new ForgeFailure(
-        'invalid_response',
-        'GitLab returned an invalid or incomplete JSON response',
-        method === 'GET' ? 'refused' : 'verification_failed',
-      );
-    }
+    return responseJson(await this.request(method, path, options), method);
+  }
+
+  async projectLabelSettings(repo) {
+    this.project(repo);
+    const response = await this.#fetchRoute('GET', '/api/graphql', {
+      query: { query: projectLabelQuery, variables: JSON.stringify({ path: repo.path }) },
+    });
+    return responseJson(response, 'GET');
   }
 
   get(path, query) {

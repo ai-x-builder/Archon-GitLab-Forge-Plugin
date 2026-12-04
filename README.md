@@ -101,6 +101,15 @@ Quick Actions in submitted Markdown. Operations that only accept text reject
 such lines before sending the text. Notes that GitLab would normalize are refused
 before submission to preserve Archon's exact content verification.
 
+GitLab scoped labels replace any existing label in the same scope. Before adding
+a label containing `::`, the plugin reads the target project's scoped-label
+setting through `/api/graphql`. It can add that label when the setting is off,
+or when instance metadata confirms Community Edition on a server without that
+query. With scoped labels enabled, an addition could replace a label another
+writer assigned moments earlier, so the plugin refuses the addition before
+writing. It also refuses when it cannot determine support. Existing assignments
+are idempotent, and removing a label uses GitLab's single-label operation.
+
 Concurrent plugin processes sharing a user home coordinate issue creation,
 issue closure, and marked comments through SQLite locks in
 `~/.cache/archon-forge-gitlab/marker-locks`. The directory must be writable.
