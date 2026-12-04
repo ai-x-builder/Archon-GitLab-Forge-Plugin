@@ -3,7 +3,17 @@ import { ForgeFailure } from './client.js';
 import { assertGitLabNoteText, assertLiteralGitLabText, upsertGitLabNote } from './issues.js';
 import { prepareLegacySquash, verifyLegacySquash } from './legacy-squash.js';
 
-const draftPrefix = /^\s*(?:\[(?:Draft|WIP)\]|\((?:Draft|WIP)\)|(?:Draft|WIP):)\s*/i;
+const modernDraftPrefix = /^(?:\[Draft\]|\(Draft\)|Draft:)\s*/i;
+const legacyDraftPrefix = /^(?:\[WIP\]|WIP:)\s*/i;
+// GitLab's historical WIP expressions also matched within a title. Later releases
+// anchored the Draft forms, then removed WIP recognition in 14.8.
+const draftTitleRules = [
+  { major: 14, minor: 8, marker: modernDraftPrefix },
+  { major: 14, minor: 4, marker: /^(?:\[draft\]|\(draft\)|draft:|WIP$)|\[WIP\]|WIP:/i },
+  { major: 13, minor: 11, marker: /^(?:\[draft\]|\(draft\)|draft:|draft\s-\s|draft$|WIP$)|\[WIP\]|WIP:/i },
+  { major: 13, minor: 2, marker: /\[(?:WIP|draft)\]|\(draft\)|(?:WIP|draft):|draft\s-\s|(?:WIP|draft)$/i },
+  { major: 0, minor: 0, marker: /\[WIP\]|WIP:|WIP\s/i },
+];
 const states = new Map([
   ['opened', 'open'],
   ['closed', 'closed'],
@@ -286,6 +296,47 @@ async function readBranch(client, repo, name) {
   return branch.commit.id;
 }
 
+async function titleForCreate(client, repo, project, title, draft) {
+  if (!draft && !draftTitleRules.some(({ marker }) => marker.test(title))) return title;
+
+  // squash_option proves Draft: support. Use it only if all versions supporting
+  // Draft: agree on whether the original title already marks this MR as a draft.
+  const modern = draftTitleRules[0];
+  const matchesModern = modern.marker.test(title);
+  const sameAfterWipRename = draftTitleRules.slice(0, -1).every(({ marker }) =>
+    marker.test(title) === matchesModern,
+  );
+  let rule = modern;
+  if (!sameAfterWipRename || typeof project?.squash_option !== 'string') {
+    try {
+      const metadata = await client.get('/version');
+      const version = /^(\d+)\.(\d+)(?:\.|$)/.exec(metadata?.version);
+      requireResponse(version, 'GitLab did not identify a supported draft title marker');
+      const major = Number(version[1]);
+      const minor = Number(version[2]);
+      rule = draftTitleRules.find((row) =>
+        major > row.major || (major === row.major && minor >= row.minor),
+      );
+    } catch (error) {
+      if (!(error instanceof ForgeFailure && ['authorization', 'not_found'].includes(error.kind))) {
+        throw error;
+      }
+      if (
+        !sameAfterWipRename ||
+        project ||
+        typeof (await readProject(client, repo)).squash_option !== 'string'
+      ) {
+        throw error;
+      }
+    }
+  }
+  if (rule.marker.test(title)) {
+    if (!draft) throw new ForgeFailure('invalid_request', 'GitLab would mark this title as a draft');
+    return title;
+  }
+  return draft ? (rule.major === 0 ? 'WIP: ' : 'Draft: ') + title : title;
+}
+
 async function create(client, request) {
   const { repo, headRepo, head, headRevision, base, body, draft } = request;
   assertLiteralGitLabText(body);
@@ -295,11 +346,7 @@ async function create(client, request) {
       'Source and target projects must use the same GitLab host',
     );
   }
-  if (
-    !nonempty(request.title) ||
-    typeof draft !== 'boolean' ||
-    (!draft && draftPrefix.test(request.title))
-  ) {
+  if (!nonempty(request.title) || typeof draft !== 'boolean') {
     throw new ForgeFailure('invalid_request', 'Merge request title and draft status disagree');
   }
   const fork = !sameRepo(repo, headRepo);
@@ -309,8 +356,7 @@ async function create(client, request) {
   ]);
   if (headAtStart !== headRevision)
     throw new ForgeFailure('conflict', 'GitLab source branch no longer matches the requested head');
-  const title =
-    draft && !draftPrefix.test(request.title) ? `Draft: ${request.title}` : request.title;
+  const title = await titleForCreate(client, repo, destination, request.title, draft);
   const written = await client.write('POST', `${client.project(headRepo)}/merge_requests`, {
     source_branch: head,
     target_branch: base,
@@ -366,8 +412,15 @@ async function setDraft(client, { ref }, draft) {
   if (isDraft(before) === draft)
     return applied(ref, false, { pr: await prRecord(client, ref, before) });
   requireResponse(nonempty(before.title), 'GitLab omitted the merge request title');
-  const title = draft ? `Draft: ${before.title}` : before.title.replace(draftPrefix, '');
-  if (!nonempty(title) || draftPrefix.test(title) !== draft || title === before.title) {
+  // The observed draft flag establishes that the leading marker is meaningful. Keep a
+  // following title from the other dialect intact, e.g. "Draft: WIP: Migration".
+  const existingPrefix = [modernDraftPrefix, legacyDraftPrefix].find((prefix) =>
+    prefix.test(before.title),
+  ) ?? /^(?:\(WIP\)|WIP\s+|Draft\s-\s)\s*/i;
+  const title = draft
+    ? (typeof before.draft === 'boolean' ? 'Draft: ' : 'WIP: ') + before.title
+    : before.title.replace(existingPrefix, '');
+  if (!nonempty(title) || (!draft && existingPrefix.test(title)) || title === before.title) {
     throw new ForgeFailure('unsupported_op', 'GitLab did not expose an editable draft title');
   }
   await client.write('PUT', targetPath(client, ref), { title });

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { ForgeFailure } from '../src/client.js';
 import { mergeRequestHandlers as handlers } from '../src/merge-requests.js';
 
 const repo = { host: 'gitlab.example.com', path: 'group/sub/project' };
@@ -80,6 +81,7 @@ describe('GitLab merge requests', () => {
   test('draft creation sends the GitLab title prefix and verifies independent read-back', async () => {
     const client = fakeClient(
       (path) => {
+        if (path === '/version') return { version: '17.9.1-ee' };
         if (path === projectPath + '/repository/branches/feature%2Ftest') {
           return { name: 'feature/test', commit: { id: head } };
         }
@@ -120,6 +122,148 @@ describe('GitLab merge requests', () => {
       pr: { number: 7, is_draft: true },
     });
   });
+
+  for (const [version, requestedTitle, draftTitle, readyTitle, markers, legacy] of [
+    ['12.10.0', 'Draft: Change', 'WIP: Draft: Change', 'Draft: Change', /^(WIP:|WIP\s)/, true],
+    ['13.1.1', 'WIP Change', 'WIP Change', 'Change', /^(WIP:|WIP\s)/, true],
+    ['13.2.0', 'WIP: Change', 'WIP: Change', 'Change', /^(WIP:|Draft:)/, true],
+    ['14.7.9', '[WIP] Change', '[WIP] Change', 'Change', /^(\[WIP\]|WIP:|Draft:)/, false],
+    ['14.8.0', 'WIP: Change', 'Draft: WIP: Change', 'WIP: Change', /^Draft:/, false],
+    [null, 'WIP migration notes', 'Draft: WIP migration notes', 'WIP migration notes', /^Draft:/, false],
+  ]) {
+    test(`creates and readies a draft on ${version ?? 'a project with restricted metadata'}`, async () => {
+      let title;
+      const client = fakeClient(
+        (path) => {
+          if (path === '/version') {
+            if (version) return { version };
+            throw new ForgeFailure('authorization', 'No access to metadata', 'refused', {
+              status: 403,
+            });
+          }
+          if (path === projectPath) {
+            return { id: 120, path_with_namespace: repo.path, squash_option: 'never' };
+          }
+          if (path.endsWith('/repository/branches/feature%2Ftest')) {
+            return { name: defaults.source_branch, commit: { id: head } };
+          }
+          expect(path).toBe(mrPath);
+          const marked = markers.test(title);
+          return { ...defaults, title, draft: legacy ? undefined : marked, work_in_progress: marked };
+        },
+        undefined,
+        (_method, _path, body) => {
+          title = body.title;
+          return { iid: ref.number };
+        },
+      );
+      const result = await handlers['pr.create'](client, {
+        repo,
+        headRepo: repo,
+        head: defaults.source_branch,
+        headRevision: head,
+        base: 'dev',
+        title: requestedTitle,
+        body: defaults.description,
+        draft: true,
+      });
+      expect(title).toBe(draftTitle);
+      expect(result.pr.is_draft).toBe(true);
+      expect((await handlers['pr.ready'](client, { ref })).pr.is_draft).toBe(false);
+      expect(title).toBe(readyTitle);
+    });
+  }
+
+  test('a legacy MR switches to WIP and back without leaving it mergeable on draft', async () => {
+    let title = 'Change';
+    const client = fakeClient(
+      () => ({ ...defaults, title, draft: undefined, work_in_progress: title.startsWith('WIP: ') }),
+      undefined,
+      (_method, _path, body) => {
+        title = body.title;
+      },
+    );
+    expect((await handlers['pr.draft'](client, { ref })).pr.is_draft).toBe(true);
+    expect(title).toBe('WIP: Change');
+    expect((await handlers['pr.ready'](client, { ref })).pr.is_draft).toBe(false);
+    expect(title).toBe('Change');
+  });
+
+  test('restoring a modern MR to ready preserves its original WIP title', async () => {
+    let title = 'WIP: Migration';
+    const client = fakeClient(
+      () => ({ ...defaults, title, draft: title.startsWith('Draft: ') }),
+      undefined,
+      (_method, _path, body) => {
+        title = body.title;
+      },
+    );
+    expect((await handlers['pr.draft'](client, { ref })).pr.is_draft).toBe(true);
+    expect(title).toBe('Draft: WIP: Migration');
+    expect((await handlers['pr.ready'](client, { ref })).pr.is_draft).toBe(false);
+    expect(title).toBe('WIP: Migration');
+  });
+
+  for (const [version, title, expected] of [
+    [null, 'Describe the migration', 'applied'],
+    ['14.8.0', 'WIP migration notes', 'applied'],
+    ['13.1.0', 'WIP migration notes', 'refused'],
+    ['12.10.0', 'Plan WIP migration notes', 'refused'],
+    ['12.10.0', 'Plan [WIP] migration', 'refused'],
+    ['13.2.0', 'Plan WIP migration notes', 'applied'],
+    ['13.2.0', 'Plan Draft: notes', 'refused'],
+    ['13.10.0', 'Plan a draft', 'refused'],
+    ['13.11.0', 'Plan a draft', 'applied'],
+    ['14.3.0', 'Draft - migration', 'refused'],
+    ['14.4.0', 'Draft - migration', 'applied'],
+    ['14.7.0', 'WIP', 'refused'],
+    ['14.7.0', 'Plan WIP: migration', 'refused'],
+    ['14.8.0', 'Plan WIP: migration', 'applied'],
+    ['hidden', 'Plan WIP: migration', 'unknown'],
+  ]) {
+    test(`ready MR "${title}" on ${version ?? 'an unknown version'} is ${expected}`, async () => {
+      const client = fakeClient(
+        (path) => {
+          if (path === '/version') {
+            expect(version).not.toBeNull();
+            if (version === 'hidden') {
+              throw new ForgeFailure('authorization', 'No access to metadata', 'refused', {
+                status: 403,
+              });
+            }
+            return { version };
+          }
+          if (path.endsWith('/repository/branches/feature%2Ftest')) {
+            return { name: defaults.source_branch, commit: { id: head } };
+          }
+          expect(path).toBe(mrPath);
+          return { ...defaults, title };
+        },
+        undefined,
+        () => ({ iid: ref.number }),
+      );
+      const result = handlers['pr.create'](client, {
+        repo,
+        headRepo: repo,
+        head: defaults.source_branch,
+        headRevision: head,
+        base: defaults.target_branch,
+        title,
+        body: defaults.description,
+        draft: false,
+      });
+      if (expected === 'applied') {
+        expect((await result).pr.is_draft).toBe(false);
+        expect(client.writes[0].body.title).toBe(title);
+      } else {
+        await expect(result).rejects.toMatchObject({
+          kind: expected === 'unknown' ? 'authorization' : 'invalid_request',
+          outcome: 'refused',
+        });
+        expect(client.writes).toHaveLength(0);
+      }
+    });
+  }
 
   test('an acknowledged description write is not reported as applied until independently verified', async () => {
     const client = fakeClient(
