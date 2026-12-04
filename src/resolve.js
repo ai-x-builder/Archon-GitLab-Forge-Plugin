@@ -82,6 +82,24 @@ function parseRemote(remote, web) {
   }
 }
 
+export function parseSubjectPath(path, { allowLegacy = false } = {}) {
+  const match =
+    /^(.+)\/-\/(issues|work_items|merge_requests)\/([1-9]\d*)$/.exec(path) ??
+    (allowLegacy && /^(.+)\/(issues|merge_requests)\/([1-9]\d*)$/.exec(path));
+  if (!match) return null;
+  const project = match[1];
+  if (
+    /^(?:groups|api)\//i.test(project) ||
+    project.split('/').includes('-') ||
+    !validProjectPath(project)
+  ) {
+    return null;
+  }
+  const number = Number(match[3]);
+  if (!Number.isSafeInteger(number)) return null;
+  return { path: project, kind: match[2] === 'merge_requests' ? 'pr' : 'issue', number };
+}
+
 export function resolveGitLabRequest(request, selectedHost, plugin) {
   const none = { kind: 'none', forge: 'none' };
   const parsed = parseRemote(request.remote, request.web === true);
@@ -94,14 +112,14 @@ export function resolveGitLabRequest(request, selectedHost, plugin) {
   let path = parsed.path.replace(/\/$/, '');
   let subject;
   if (request.web) {
-    const match = /^(.+)\/-\/(issues|merge_requests)\/([1-9]\d*)$/.exec(path);
-    if (!match || !Number.isSafeInteger(Number(match[3]))) return none;
-    path = match[1];
-    subject = { kind: match[2] === 'issues' ? 'issue' : 'pr', number: Number(match[3]) };
+    const item = parseSubjectPath(path);
+    if (!item) return none;
+    path = item.path;
+    subject = { kind: item.kind, number: item.number };
   } else {
     path = path.replace(/\.git$/, '');
+    if (!validProjectPath(path)) return none;
   }
-  if (!validProjectPath(path)) return none;
 
   return {
     kind: 'resolved',

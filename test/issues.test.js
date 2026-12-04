@@ -71,6 +71,22 @@ async function call(client, op, args) {
   return value;
 }
 
+test('reads a project work item URL only for the requested issue', async () => {
+  const url = webUrl.replace('/-/issues/', '/-/work_items/');
+  const view = (web_url) => call(fixture(() => issueData({ web_url })), 'workitem.view', { ref });
+  expect((await view(url)).url).toBe(url);
+  const legacy = webUrl.replace('/-/issues/', '/issues/');
+  expect((await view(legacy)).url).toBe(legacy);
+  for (const mismatch of [
+    url.replace(repo.host, 'other.example'),
+    url.replace(repo.path, 'other/project'),
+    url.replace('/17', '/18'),
+    url.replace('/work_items/', '/merge_requests/'),
+  ]) {
+    await expect(view(mismatch)).rejects.toMatchObject({ kind: 'invalid_response' });
+  }
+});
+
 test('creates an issue once and independently verifies its marked description', async () => {
   const marker = '<!-- archon-create:item -->';
   const body = marker + '\nProblem';

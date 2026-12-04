@@ -46,6 +46,24 @@ test('resolves GitLab Git remotes and qualified issue/MR URLs', () => {
   }
 });
 
+test('resolves project work items and ignores unrelated routes', () => {
+  const resolve = (path) =>
+    resolveGitLabRequest({ web: true, remote: 'https://' + host + '/' + path }, host, identity);
+  expect(resolve(project.path + '/-/work_items/17?tab=notes#note_1')).toMatchObject({
+    repo: project, subject: { kind: 'issue', number: 17 },
+  });
+  for (const path of [
+    'groups/team/-/work_items/17',
+    'team/project/-/work_items/0',
+    'team/project/-/blob/main/issues/17',
+    'team/project/-/blob/main/-/work_items/17',
+    'team/project/-/-/work_items/17',
+    'api/v4/projects/123/issues/17',
+  ]) {
+    expect(resolve(path)).toEqual({ kind: 'none', forge: 'none' });
+  }
+});
+
 test('requires a trusted same-host API origin with TLS outside loopback', () => {
   expect(parseArguments(['--host', host, 'metadata'])).toEqual({
     host,

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ForgeFailure } from './client.js';
 import { withMarkerLock } from './marker-lock.js';
+import { parseSubjectPath } from './resolve.js';
 
 const closeReasons = new Set(['completed', 'not_planned', 'duplicate']);
 
@@ -78,10 +79,8 @@ function subjectWebUrl(value, { ref, kind }) {
   try {
     const url = new URL(value);
     const origin = new URL(url.protocol + '//' + ref.repo.host);
-    const path = decodeURIComponent(url.pathname).replace(/\/$/, '').toLowerCase();
-    const collection = kind === 'pr' ? 'merge_requests' : 'issues';
-    const expected = '/' + ref.repo.path.toLowerCase();
-    const suffix = '/' + collection + '/' + ref.number;
+    const path = decodeURIComponent(url.pathname.slice(1)).replace(/\/$/, '').toLowerCase();
+    const item = parseSubjectPath(path, { allowLegacy: true });
     if (
       ['https:', 'http:'].includes(url.protocol) &&
       url.host === origin.host &&
@@ -89,7 +88,9 @@ function subjectWebUrl(value, { ref, kind }) {
       !url.password &&
       !url.search &&
       !url.hash &&
-      (path === expected + '/-' + suffix || path === expected + suffix)
+      item?.path === ref.repo.path.toLowerCase() &&
+      item.kind === kind &&
+      item.number === ref.number
     ) {
       return url.href;
     }
