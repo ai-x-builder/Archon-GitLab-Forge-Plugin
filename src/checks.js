@@ -16,11 +16,21 @@ function invalidGitLab(message) {
   throw new ForgeFailure('invalid_response', message);
 }
 
+function isFullSha(value) {
+  return typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);
+}
+
 function sha(value, label) {
-  if (typeof value !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value)) {
+  if (!isFullSha(value)) {
     invalidGitLab(`GitLab did not provide a complete ${label}`);
   }
   return value;
+}
+
+function requestedSha(value) {
+  if (!isFullSha(value)) {
+    throw new ForgeFailure('invalid_request', 'Specify a full Git commit SHA for GitLab checks');
+  }
 }
 
 function apiId(value, label) {
@@ -181,17 +191,40 @@ function mergeRequestPath(client, ref) {
   return `${client.project(ref.repo)}/merge_requests/${ref.number}`;
 }
 
-async function pullState(client, ref) {
+function mrChecksResult(ref, revision, { units, summary }, atHead) {
+  return {
+    ref,
+    revision,
+    units: atHead ? units : units.map((check) => ({ ...check, rerun: null })),
+    summary,
+    required: null,
+  };
+}
+
+async function checksAtProjectCommit(client, ref, revision) {
+  const checks = await commitState(client, {
+    repo: ref.repo,
+    at: { kind: 'revision', revision },
+  });
+  return mrChecksResult(ref, revision, checks, false);
+}
+
+async function pullState(client, ref, requestedRevision) {
+  if (requestedRevision !== undefined) requestedSha(requestedRevision);
   const project = client.project(ref.repo);
   const path = mergeRequestPath(client, ref);
   const mr = await client.get(path);
   if (mr.iid !== ref.number) invalidGitLab('GitLab returned a different merge request');
-  const revision = sha(mr.sha, 'merge request head SHA');
+  const head = sha(mr.sha, 'merge request head SHA');
+  const revision = requestedRevision ?? head;
+  const atHead = sameSha(head, revision);
+  const target = mr.target_project_id ?? mr.project_id;
+  const localCommit = !(mr.source_project_id && target && mr.source_project_id !== target);
+  if (!atHead && localCommit) return checksAtProjectCommit(client, ref, revision);
   if (typeof mr.source_branch !== 'string' || !mr.source_branch) {
     invalidGitLab('GitLab did not provide the merge request source branch');
   }
 
-  const target = mr.target_project_id ?? mr.project_id;
   const headPipeline = mr.head_pipeline;
   let pipelines;
   const otherPipelines = [];
@@ -201,7 +234,11 @@ async function pullState(client, ref) {
   } else {
     const listed = await client.list(`${path}/pipelines`);
     pipelines = newestPipelines(listed, revision, null);
-    if (headPipeline) {
+    if (!atHead && pipelines.length === 0) {
+      // A fork MR can also name a commit already present in the target project.
+      return checksAtProjectCommit(client, ref, revision);
+    }
+    if (atHead && headPipeline) {
       otherPipelines.push(headPipeline);
     } else if (pipelines.length === 0 && target && mr.source_project_id === target) {
       const listedOnBranch = await client.list(`${project}/pipelines`, {
@@ -220,13 +257,12 @@ async function pullState(client, ref) {
       (target && pipeline.project_id && pipeline.project_id !== target) ||
       (!pipeline.project_id && mr.source_project_id && target && mr.source_project_id !== target),
   }));
-  const localCommit = !(mr.source_project_id && target && mr.source_project_id !== target);
   const checks = await checkUnits(client, project, revision, pipelines, {
-    branch: mr.source_branch,
+    branch: atHead ? mr.source_branch : null,
     otherPipelines,
     localCommit,
   });
-  return { ref, revision, ...checks, required: null };
+  return mrChecksResult(ref, revision, checks, atHead);
 }
 
 async function commitState(client, input) {
@@ -246,9 +282,7 @@ async function commitState(client, input) {
     if (current.name !== branch) invalidGitLab('GitLab returned a different default branch');
     revision = sha(current.commit?.id, 'default branch SHA');
   } else {
-    if (typeof at.revision !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(at.revision)) {
-      throw new ForgeFailure('invalid_request', 'Specify a full Git commit SHA for GitLab checks');
-    }
+    requestedSha(at.revision);
     const commit = await client.get(`${project}/repository/commits/${at.revision}`);
     if (!sameSha(commit.id, at.revision)) invalidGitLab('GitLab returned a different commit');
     revision = at.revision;
@@ -404,7 +438,7 @@ async function checkLogs(client, input) {
 }
 
 export const checkHandlers = {
-  'checks.state': (client, input) => pullState(client, input.ref),
+  'checks.state': (client, { ref, revision }) => pullState(client, ref, revision),
   'checks.commit': commitState,
   'checks.rerun': rerunChecks,
   'checks.logs': checkLogs,

@@ -1,4 +1,6 @@
 import {
+  checksObservationSchema,
+  checksRequestSchema,
   forgeRequestSchema,
   forgeResponseSchema,
   isMutationRequest,
@@ -14,6 +16,10 @@ import { issueHandlers } from './issues.js';
 import { mergeRequestHandlers } from './merge-requests.js';
 
 const identity = { name: 'gitlab', version };
+// The release baseline strips the optional revision added to checks.state later.
+const checksStateRequestSchema = checksRequestSchema.shape.revision
+  ? checksRequestSchema
+  : checksRequestSchema.extend({ revision: checksObservationSchema.shape.revision.optional() });
 const handlers = Object.freeze({
   ...checkHandlers,
   ...issueHandlers,
@@ -132,7 +138,8 @@ async function run(argv) {
     );
     return 1;
   }
-  const request = forgeRequestSchema.safeParse(raw);
+  const schema = raw?.op === 'checks.state' ? checksStateRequestSchema : forgeRequestSchema;
+  const request = schema.safeParse(raw);
   if (!request.success) {
     const operationId =
       typeof raw?.operationId === 'string' && raw.operationId !== '' ? raw.operationId : 'invalid';

@@ -79,6 +79,9 @@ The tests exercise mocked GitLab responses and a loopback HTTP server.
 
 ## Platform behavior
 
+The commit-specific MR check behavior below applies to
+builds from this source checkout after v0.1.2.
+
 GitLab merge requests implement Archon's pull request operations. The plugin enforces
 the requested source head SHA via GitLab's merge API. It refuses conditions that need
 atomic base or tree checks. Set the requested squash mode on the MR or in the
@@ -101,6 +104,9 @@ before submission to preserve Archon's exact content verification.
 For CI, GitLab does not report a per-job required-check allowlist. The plugin
 reports the GitLab pipeline rollup and job states. A successful merged-results
 pipeline on a synthetic commit does not certify the MR's source head.
+On hosts that forward the optional `checks.state.revision`, supplying a full SHA
+reads CI for that commit. Omitting it selects the current MR head. With the
+documented Archon baseline `f9543df48`, use `checks.commit` to read a specific SHA.
 
 ## References
 

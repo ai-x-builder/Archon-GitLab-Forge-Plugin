@@ -6,6 +6,7 @@ const { checkForgeAccess, dispatchForge } = await import(
   join(source, 'packages/forge/src/dispatch.ts')
 );
 const { discoverPlugins } = await import(join(source, 'packages/forge/src/discovery.ts'));
+const { checksRequestSchema } = await import(join(source, 'packages/forge/src/operations.ts'));
 const pack = Bun.YAML.parse(
   await Bun.file(join(source, '.archon/workflows/sdlc/.pack/pack.yaml')).text(),
 );
@@ -198,6 +199,69 @@ test('Archon accepts verified mutation results and distinguishes failed read-bac
       },
     });
     expect(methods).toEqual(['GET', 'PUT', 'GET', 'GET', 'GET', 'PUT', 'GET']);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test('reads the pinned revision both on stdin and through the installed Archon contract', async () => {
+  const pinned = 'b'.repeat(40);
+  const head = 'a'.repeat(40);
+  const project = '/api/v4/projects/group%2Fproject';
+  const mrPath = project + '/merge_requests/1';
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request) {
+      const { pathname, searchParams } = new URL(request.url);
+      if (pathname === mrPath) {
+        return Response.json({
+          iid: 1, sha: head, source_branch: 'feature', source_project_id: 1, target_project_id: 1,
+        });
+      }
+      if (pathname === project + '/repository/commits/' + pinned) {
+        return Response.json({ id: pinned });
+      }
+      if (pathname === project + '/pipelines' && searchParams.get('sha') === pinned) {
+        return Response.json([]);
+      }
+      if (pathname === project + '/repository/commits/' + pinned + '/statuses') {
+        return Response.json([{ id: 7, name: 'gate', sha: pinned, ref: 'feature', status: 'failed' }]);
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  try {
+    const host = server.url.host;
+    const ref = { repo: { host, path: 'group/project' }, number: 1 };
+    const input = { op: 'checks.state', operationId: 'pinned', ref, revision: pinned };
+    // Exercise the wire format directly: the baseline host predates this optional field.
+    const argv = [executable, '--host', host, '--api-origin', server.url.origin, 'op', input.op];
+    const child = Bun.spawn(argv, {
+      env: { ARCHON_FORGE_TOKEN: 'fake-token' },
+      stdin: new Blob([JSON.stringify(input)]),
+      stdout: 'pipe',
+    });
+    const response = await new Response(child.stdout).json();
+    expect(response).toMatchObject({
+      ok: true,
+      result: { value: { ref, revision: pinned, summary: { state: 'red' } } },
+    });
+    expect(await child.exited).toBe(0);
+
+    const request = checksRequestSchema.shape.revision
+      ? input
+      : {
+          op: 'checks.commit',
+          operationId: 'pinned-commit',
+          repo: ref.repo,
+          at: { kind: 'revision', revision: pinned },
+        };
+    const dispatched = await dispatchForge(request, options(host, server.url.origin, 'fake-token'));
+    expect(dispatched.response).toMatchObject({
+      ok: true,
+      result: { op: request.op, value: { revision: pinned, summary: { state: 'red' } } },
+    });
   } finally {
     await server.stop(true);
   }

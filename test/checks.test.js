@@ -104,6 +104,75 @@ test('checks.commit reports the SHA obtained from the default branch', async () 
   });
 });
 
+test('a pinned MR check keeps only pipelines and statuses for the requested revision', async () => {
+  const pinned = 'b'.repeat(40);
+  const { client, calls } = fixture({
+    [`${project}/repository/commits/${pinned}`]: { id: pinned },
+    [pipelinesPath]: [pipeline, { ...pipeline, id: 88, sha: pinned, status: 'success' }],
+    [`${pipelinesPath}/88/jobs`]: [],
+    [`${project}/repository/commits/${pinned}/statuses`]: [
+      { id: 10, name: 'gate', status: 'pending', sha: pinned, ref: 'release' },
+      { id: 11, name: 'current gate', status: 'failed', sha: revision, ref: 'feature' },
+    ],
+  });
+  const result = await checkHandlers['checks.state'](client, { ref, revision: pinned });
+  expect(result).toMatchObject({
+    ref, revision: pinned, required: null, summary: { state: 'pending' },
+  });
+  expect(result.units.map(({ unit }) => unit.id)).toEqual(['pipeline:88', 'status:10']);
+  expect(calls.find(({ path }) => path === pipelinesPath).query).toEqual({ sha: pinned });
+  expect(calls.some(({ path }) => path === jobsPath || path === statusesPath)).toBe(false);
+});
+
+test('a pinned fork check reads only MR-linked aggregates for foreign pipelines', async () => {
+  const pinned = 'b'.repeat(40);
+  const { client, calls } = fixture({
+    [mrPath]: { ...mr, source_project_id: 2 },
+    [`${mrPath}/pipelines`]: [pipeline, { ...pipeline, project_id: 2, sha: pinned, id: 70 }],
+  });
+  const result = await checkHandlers['checks.state'](client, { ref, revision: pinned });
+  expect(result.revision).toBe(pinned);
+  expect(result.units.map(({ unit }) => unit.id)).toEqual(['pipeline:70']);
+  expect(calls.map(({ path }) => path)).toEqual([mrPath, `${mrPath}/pipelines`]);
+});
+
+test('only MR-head observations offer to retry a failed job from an MR check', async () => {
+  const pinned = 'b'.repeat(40);
+  const historicalPipeline = { ...pipeline, sha: pinned };
+  const job = { ...failed, commit: { id: pinned }, pipeline: { id: pipeline.id, sha: pinned } };
+  const setup = {
+    [`${project}/repository/commits/${pinned}`]: { id: pinned },
+    [`${project}/repository/commits/${pinned}/statuses`]: [],
+    [pipelinesPath]: [historicalPipeline],
+    [jobsPath]: [job],
+  };
+  const selected = (result) => result.units.find(({ unit }) => unit.id === 'job:51');
+  for (const sourceProject of [1, 2]) {
+    const { client } = fixture({
+      ...setup,
+      [mrPath]: { ...mr, source_project_id: sourceProject },
+      [`${mrPath}/pipelines`]: [historicalPipeline],
+    });
+    const state = await checkHandlers['checks.state'](client, { ref, revision: pinned });
+    expect(selected(state)).toMatchObject({ state: 'red', rerun: null });
+  }
+  const { client } = fixture(setup);
+  const commit = await checkHandlers['checks.commit'](client, {
+    repo, at: { kind: 'revision', revision: pinned },
+  });
+  expect(selected(commit).rerun).toMatchObject({ attempt: 51 });
+  const head = await checkHandlers['checks.state'](fixture().client, { ref, revision });
+  expect(selected(head).rerun).toMatchObject({ attempt: 51 });
+});
+
+test('a pinned MR check rejects an invalid Git object ID before reading GitLab', async () => {
+  const { client, calls } = fixture();
+  await expect(
+    checkHandlers['checks.state'](client, { ref, revision: 'feature' }),
+  ).rejects.toMatchObject({ kind: 'invalid_request' });
+  expect(calls).toHaveLength(0);
+});
+
 test('a merged-result pipeline for another commit supplies no proof about the MR head', async () => {
   const { client } = fixture({
     [mrPath]: { ...mr, head_pipeline: { ...pipeline, status: 'success', sha: 'b'.repeat(40) } },
