@@ -136,6 +136,93 @@ test('a pinned fork check reads only MR-linked aggregates for foreign pipelines'
   expect(calls.map(({ path }) => path)).toEqual([mrPath, `${mrPath}/pipelines`]);
 });
 
+test('fork checks retain the latest pipeline in each project and offer only local jobs for retry', async () => {
+  const target = { ...pipeline, source: 'merge_request_event' };
+  const fork = { ...target, project_id: 2, id: 119, status: 'success' };
+  const olderTarget = { ...target, id: 115, status: 'failed' };
+  const { client, calls } = fixture({
+    [mrPath]: { ...mr, source_project_id: 2, head_pipeline: fork },
+    [`${mrPath}/pipelines`]: [target, fork, olderTarget],
+  });
+  const result = await checkHandlers['checks.state'](client, { ref });
+  expect(result.summary).toEqual({
+    state: 'red', counts: { total: 3, green: 1, red: 2, pending: 0, gated: 0, unknown: 0 },
+  });
+  const job = result.units.find(({ unit }) => unit.id === 'job:51');
+  expect(job.rerun).toMatchObject({ attempt: 51 });
+  expect(result.units.filter(({ rerun }) => rerun)).toHaveLength(1);
+  const jobReads = calls.filter(({ path }) => path.endsWith('/jobs')).map(({ path }) => path);
+  expect(jobReads).toEqual([jobsPath]);
+});
+
+test('fork checks combine an unlisted head with the available list and fail when the list cannot be read', async () => {
+  const fork = { ...pipeline, project_id: 2, id: 120, status: 'failed', source: 'merge_request_event' };
+  const details = { ...mr, source_project_id: 2, head_pipeline: fork };
+  const { client } = fixture({
+    [mrPath]: details,
+    [`${mrPath}/pipelines`]: [{ ...pipeline, source: 'merge_request_event', status: 'success' }],
+    [jobsPath]: [],
+  });
+  const result = await checkHandlers['checks.state'](client, { ref });
+  expect(result.units.map(({ unit }) => unit.id).sort()).toEqual(['pipeline:118', 'pipeline:120']);
+  expect(result.summary.state).toBe('red');
+  const incomplete = fixture({
+    [mrPath]: { ...details, head_pipeline: { ...fork, status: 'success' } },
+  });
+  await expect(checkHandlers['checks.state'](incomplete.client, { ref })).rejects.toThrow();
+});
+
+test('a merged-results head stays unknown beside exact fork checks', async () => {
+  const source = { ...pipeline, project_id: 2, status: 'success' };
+  const synthetic = { ...source, id: 123, sha: 'c'.repeat(40) };
+  const { client } = fixture({
+    [mrPath]: { ...mr, source_project_id: 2, head_pipeline: synthetic },
+    [`${mrPath}/pipelines`]: [source, synthetic],
+  });
+  const result = await checkHandlers['checks.state'](client, { ref });
+  expect(result.summary).toEqual({
+    state: 'unknown', counts: { total: 2, green: 1, red: 0, pending: 0, gated: 0, unknown: 1 },
+  });
+  expect(result.units.find(({ unit }) => unit.id === 'pipeline:123').state).toBe('unknown');
+});
+
+test('fork checks refuse contradictory ownership or SHA for the same pipeline ID', async () => {
+  const fork = { ...pipeline, project_id: 2, status: 'failed' };
+  const alternate = 'b'.repeat(40);
+  for (const [head, row] of [
+    [fork, { ...fork, sha: alternate }],
+    [{ ...fork, sha: alternate }, fork],
+    [fork, { ...fork, project_id: 1 }],
+  ]) {
+    const { client, calls } = fixture({
+      [mrPath]: { ...mr, source_project_id: 2, head_pipeline: head },
+      [`${mrPath}/pipelines`]: [row],
+    });
+    await expect(checkHandlers['checks.state'](client, { ref })).rejects.toMatchObject({
+      kind: 'invalid_response',
+    });
+    expect(calls.some(({ path }) => path.endsWith('/jobs'))).toBe(false);
+  }
+});
+
+test('legacy fork rows without an owner or a source keep distinct failures at the requested SHA', async () => {
+  const pinned = 'b'.repeat(40);
+  const old = { id: 7, sha: pinned, ref: 'feature', status: 'failed' };
+  const newer = { ...old, id: 8, status: 'success' };
+  const synthetic = { ...newer, id: 9, sha: 'c'.repeat(40) };
+  for (const partial of [{}, { project_id: 2 }, { source: 'merge_request_event' }]) {
+    const { client, calls } = fixture({
+      [mrPath]: { ...mr, source_project_id: 2, head_pipeline: synthetic },
+      [`${mrPath}/pipelines`]: [{ ...old, ...partial }, { ...newer, ...partial }, synthetic, pipeline],
+    });
+    const result = await checkHandlers['checks.state'](client, { ref, revision: pinned });
+    expect(result.summary.state).toBe('red');
+    expect(result.units.map(({ unit }) => unit.id).sort()).toEqual(['pipeline:7', 'pipeline:8']);
+    expect(result.units.every(({ rerun }) => rerun === null)).toBe(true);
+    expect(calls.some(({ path }) => path.endsWith('/jobs'))).toBe(false);
+  }
+});
+
 test('only MR-head observations offer to retry a failed job from an MR check', async () => {
   const pinned = 'b'.repeat(40);
   const historicalPipeline = { ...pipeline, sha: pinned };
@@ -150,7 +237,7 @@ test('only MR-head observations offer to retry a failed job from an MR check', a
   for (const sourceProject of [1, 2]) {
     const { client } = fixture({
       ...setup,
-      [mrPath]: { ...mr, source_project_id: sourceProject },
+      [mrPath]: { ...mr, source_project_id: sourceProject, head_pipeline: { ...pipeline, id: 119 } },
       [`${mrPath}/pipelines`]: [historicalPipeline],
     });
     const state = await checkHandlers['checks.state'](client, { ref, revision: pinned });

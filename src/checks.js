@@ -124,18 +124,48 @@ function jobUnit(job, pipelineId, revision) {
   };
 }
 
-function newestPipelines(pipelines, revision, branch) {
+function newestPipelines(pipelines, revision, branch, acrossProjects = false) {
   const byRef = new Map();
   for (const pipeline of pipelines) {
     if (!sameSha(pipeline.sha, revision) || (branch !== null && pipeline.ref !== branch)) continue;
     const id = apiId(pipeline.id, 'pipeline');
     const ref = pipeline.ref;
     if (typeof ref !== 'string' || !ref) invalidGitLab('GitLab returned a pipeline without a ref');
-    const key = JSON.stringify([ref, pipeline.source ?? null]);
+    // Older GitLab versions omit the project and source on MR pipeline lists.
+    // In a fork MR those rows cannot safely supersede another pipeline.
+    const owner = acrossProjects ? pipeline.project_id : null;
+    const key =
+      acrossProjects && (!owner || !pipeline.source)
+        ? id
+        : JSON.stringify([owner, ref, pipeline.source ?? null]);
     const previous = byRef.get(key);
     if (!previous || id > previous.id) byRef.set(key, pipeline);
   }
   return [...byRef.values()];
+}
+
+function forkPipelines(listed, revision, head) {
+  const byId = new Map();
+  if (head) byId.set(head.id, head);
+  for (const row of listed) {
+    const previous = byId.get(row.id);
+    const owner = row.project_id ?? previous?.project_id;
+    if (
+      previous &&
+      (typeof row.sha !== 'string' ||
+        !sameSha(previous.sha, row.sha) ||
+        (previous.project_id != null && owner !== previous.project_id))
+    ) {
+      invalidGitLab('GitLab returned conflicting identities for a merge request pipeline');
+    }
+    // The later list read supplies the status. MR detail can fill missing ownership.
+    byId.set(row.id, {
+      ...row,
+      project_id: owner,
+      source: row.source ?? previous?.source,
+    });
+  }
+  return newestPipelines(byId.values(), revision, null, true);
 }
 
 async function checkUnits(
@@ -226,19 +256,22 @@ async function pullState(client, ref, requestedRevision) {
   }
 
   const headPipeline = mr.head_pipeline;
+  const exactHeadPipeline = headPipeline && sameSha(headPipeline.sha, revision);
   let pipelines;
   const otherPipelines = [];
-  if (headPipeline && sameSha(headPipeline.sha, revision)) {
+  if (localCommit && exactHeadPipeline) {
     apiId(headPipeline.id, 'pipeline');
     pipelines = [headPipeline];
   } else {
     const listed = await client.list(`${path}/pipelines`);
-    pipelines = newestPipelines(listed, revision, null);
+    pipelines = localCommit
+      ? newestPipelines(listed, revision, null)
+      : forkPipelines(listed, revision, headPipeline);
     if (!atHead && pipelines.length === 0) {
       // A fork MR can also name a commit already present in the target project.
       return checksAtProjectCommit(client, ref, revision);
     }
-    if (atHead && headPipeline) {
+    if (atHead && headPipeline && !exactHeadPipeline) {
       otherPipelines.push(headPipeline);
     } else if (pipelines.length === 0 && target && mr.source_project_id === target) {
       const listedOnBranch = await client.list(`${project}/pipelines`, {
