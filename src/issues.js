@@ -557,16 +557,27 @@ async function searchWorkItems(client, { repo, text: search, kind, state = 'open
   const project = client.project(repo);
   const query = { search, scope: 'all', order_by: 'updated_at', sort: 'desc' };
   const sourceState = state === 'open' ? 'opened' : state === 'closed' ? 'closed' : 'all';
-  const collect = async (kind, path, state) => {
-    const rows = await client.list(project + path, { ...query, state });
-    return rows.map((row) => {
-      const subject = { kind, ref: { repo, number: id(row.iid) } };
-      const record = subjectRecord(subject, row);
-      if (typeof row.updated_at !== 'string' || !Number.isFinite(Date.parse(row.updated_at))) {
-        throw invalid('GitLab returned an invalid item update time');
+  const collect = async (kind, path, gitlabState) => {
+    const items = new Map();
+    // Each GitLab stream is ordered newest first. One extra distinct match proves truncation.
+    const pages = client.pages(project + path, { ...query, state: gitlabState }, limit + 1);
+    for await (const page of pages) {
+      for (const row of page) {
+        const subject = { kind, ref: { repo, number: id(row.iid) } };
+        const record = subjectRecord(subject, row);
+        if ((state !== 'any' && record.state !== state) || items.has(row.iid)) continue;
+        if (typeof row.updated_at !== 'string' || !Number.isFinite(Date.parse(row.updated_at))) {
+          throw invalid('GitLab returned an invalid item update time');
+        }
+        items.set(row.iid, {
+          ...record,
+          title: text(row.title, 'work item title'),
+          updatedAt: row.updated_at,
+        });
+        if (items.size > limit) return [...items.values()];
       }
-      return { ...record, title: text(row.title, 'work item title'), updatedAt: row.updated_at };
-    });
+    }
+    return [...items.values()];
   };
   const lists = [];
   if (kind !== 'pr') lists.push(collect('issue', '/issues', sourceState));
@@ -576,13 +587,15 @@ async function searchWorkItems(client, { repo, text: search, kind, state = 'open
     // includes those merge requests when searching for closed items.
     if (state === 'closed') lists.push(collect('pr', '/merge_requests', 'merged'));
   }
-  const matches = (await Promise.all(lists))
-    .flat()
-    .filter((item) => state === 'any' || item.state === state);
-  const distinct = [
-    ...new Map(matches.map((item) => [item.kind + ':' + item.ref.number, item])).values(),
-  ];
-  distinct.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const matches = (await Promise.all(lists)).flat();
+  matches.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const seen = new Set();
+  const distinct = matches.filter((item) => {
+    const key = item.kind + ':' + item.ref.number;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   return {
     repo,
     text: search,

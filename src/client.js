@@ -160,10 +160,10 @@ export class GitLabClient {
     }
   }
 
-  async list(path, query) {
-    const items = [];
+  async *pages(path, query, requestedPageSize = PAGE_SIZE) {
+    const perPage = Math.min(requestedPageSize, PAGE_SIZE);
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const response = await this.stream(path, { ...query, per_page: PAGE_SIZE, page });
+      const response = await this.stream(path, { ...query, per_page: perPage, page });
       let members;
       try {
         members = await response.json();
@@ -173,13 +173,19 @@ export class GitLabClient {
       if (!Array.isArray(members)) {
         throw new ForgeFailure('invalid_response', 'Expected a paginated GitLab list');
       }
-      items.push(...members);
       const next = response.headers.get('x-next-page');
-      if (next === '' || (next === null && members.length < PAGE_SIZE)) return items;
-      if (next !== null && next !== String(page + 1)) {
+      if (next !== null && next !== '' && next !== String(page + 1)) {
         throw new ForgeFailure('invalid_response', 'GitLab returned an unexpected next page');
       }
+      yield members;
+      if (next === '' || (next === null && members.length < perPage)) return;
     }
     throw new ForgeFailure('invalid_response', 'GitLab result exceeded the pagination limit');
+  }
+
+  async list(path, query) {
+    const items = [];
+    for await (const page of this.pages(path, query)) items.push(...page);
+    return items;
   }
 }

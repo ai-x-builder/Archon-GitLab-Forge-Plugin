@@ -461,3 +461,48 @@ test('normalizes the Issue and MR search result and includes merged items as clo
     truncated: true,
   });
 });
+
+test('search stops after one extra distinct match, even when an IID repeats across pages', async () => {
+  const requests = [];
+  const row = (iid) => issueData({
+    iid,
+    web_url: webUrl.replace(/17$/, String(iid)),
+    updated_at: new Date(Date.UTC(2026, 10, 30 - iid)).toISOString(),
+  });
+  const client = fixture((method, url) => {
+    const page = Number(url.searchParams.get('page'));
+    requests.push(page);
+    expect(method).toBe('GET');
+    expect(url.pathname).toBe(issuesPath);
+    expect(url.searchParams.get('per_page')).toBe('3');
+    expect(url.searchParams.get('order_by')).toBe('updated_at');
+    expect(url.searchParams.get('sort')).toBe('desc');
+    const rows = page === 1 ? [row(1), row(2)] : [row(2), row(3)];
+    return Response.json(rows, { headers: { 'x-next-page': String(page + 1) } });
+  });
+  const result = await call(client, 'workitem.search', {
+    repo, kind: 'issue', text: 'Problem', limit: 2,
+  });
+  expect(requests).toEqual([1, 2]);
+  expect(result.items.map((item) => item.ref.number)).toEqual([1, 2]);
+  expect(result.truncated).toBe(true);
+});
+
+test('search at the maximum limit reports an exact fit without pagination headers', async () => {
+  const pageSizes = [];
+  const client = fixture((_method, url) => {
+    pageSizes.push(Number(url.searchParams.get('per_page')));
+    if (url.searchParams.get('page') === '2') return [];
+    return Array.from({ length: 100 }, (_, index) => issueData({
+      iid: index + 1,
+      web_url: webUrl.replace(/17$/, String(index + 1)),
+      updated_at: '2026-11-25T00:00:01Z',
+    }));
+  });
+  const result = await call(client, 'workitem.search', {
+    repo, kind: 'issue', text: 'Problem', limit: 100,
+  });
+  expect(pageSizes).toEqual([100, 100]);
+  expect(result.items).toHaveLength(100);
+  expect(result.truncated).toBe(false);
+});
