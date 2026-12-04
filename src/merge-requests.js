@@ -548,24 +548,28 @@ async function mergeState(client, { ref }) {
     validId(before.source_project_id) && validId(before.target_project_id),
     'GitLab omitted source or target project identity',
   );
-  const compare =
-    head === base
-      ? { commits: [] }
-      : await client.get(`${client.project(ref.repo)}/repository/compare`, {
-          from: head,
-          to: base,
-          straight: true,
-          ...(before.source_project_id !== before.target_project_id
-            ? { from_project_id: before.source_project_id }
-            : {}),
-        });
-  requireResponse(
-    Array.isArray(compare?.commits) &&
-      compare.commits.every((commit) => typeof commit?.id === 'string' && sha.test(commit.id)) &&
-      new Set(compare.commits.map((commit) => commit.id)).size === compare.commits.length &&
-      (head === base || (compare.compare_same_ref !== true && compare.commit?.id === base)),
-    'GitLab did not compare the requested source and target commits',
-  );
+  let behind = 0;
+  if (head !== base) {
+    const compare = await client.get(`${client.project(ref.repo)}/repository/compare`, {
+      from: head,
+      to: base,
+      straight: true,
+      ...(before.source_project_id !== before.target_project_id
+        ? { from_project_id: before.source_project_id }
+        : {}),
+    });
+    // GitLab exposes the last commit in head..base, or null when base is already in head.
+    requireResponse(
+      Array.isArray(compare?.commits) &&
+        compare.commits.every((commit) => typeof commit?.id === 'string' && sha.test(commit.id)) &&
+        new Set(compare.commits.map((commit) => commit.id)).size === compare.commits.length &&
+        (compare.commits.length === 0
+          ? compare.commit === null && compare.compare_same_ref === false
+          : compare.commit?.id === base && compare.compare_same_ref !== true),
+      'GitLab did not compare the requested source and target commits',
+    );
+    behind = compare.commits.length;
+  }
   const after = await readMergeRequest(client, ref);
   if (
     after.sha !== head ||
@@ -586,7 +590,7 @@ async function mergeState(client, { ref }) {
     head_revision: head,
     base_branch: after.target_branch,
     base_revision: base,
-    behind: compare.commits.length,
+    behind,
     mergeable,
     merge_commit: after.merge_commit_sha ?? after.squash_commit_sha ?? null,
   };

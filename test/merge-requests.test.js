@@ -357,6 +357,28 @@ describe('GitLab merge requests', () => {
     });
   });
 
+  test('reports zero behind for an empty head..base range between distinct SHAs', async () => {
+    let comparison = { commits: [], commit: null, compare_same_ref: false };
+    const client = fakeClient((path, query) => {
+      if (path === mrPath) return { ...defaults, detailed_merge_status: 'mergeable' };
+      if (path.endsWith('/branches/dev')) return { name: 'dev', commit: { id: base } };
+      expect(path).toBe(projectPath + '/repository/compare');
+      expect(query).toEqual({ from: head, to: base, straight: true });
+      return comparison;
+    });
+    const state = () => handlers['pr.merge-state'](client, { ref });
+    expect(await state()).toMatchObject({ head_revision: head, base_revision: base, behind: 0 });
+    for (const invalid of [
+      { commits: [], commit: null, compare_same_ref: true },
+      { commits: [], compare_same_ref: false },
+      { commits: [], commit: { id: base }, compare_same_ref: false },
+      { commits: [{ id: base }], commit: null, compare_same_ref: false },
+    ]) {
+      comparison = invalid;
+      await expect(state()).rejects.toMatchObject({ kind: 'invalid_response' });
+    }
+  });
+
   test('rejects an atomic base or tree condition before accessing GitLab', async () => {
     const client = fakeClient(() => {
       throw new Error('Unexpected read');
