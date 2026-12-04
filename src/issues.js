@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ForgeFailure } from './client.js';
+import { withMarkerLock } from './marker-lock.js';
 
 const closeReasons = new Set(['completed', 'not_planned', 'duplicate']);
 
@@ -171,14 +172,24 @@ export async function upsertGitLabNote(client, subject, marker, body) {
     throw new ForgeFailure('invalid_request', 'GitLab note must begin with its exact marker');
   }
   assertGitLabNoteText(body);
-  const { path, record } = await readSubject(client, subject);
+  const collection = subjectPath(client, subject) + '/notes';
+  return withMarkerLock(client, subject.ref.repo, collection, marker, () =>
+    upsertMarkedNote(client, subject, marker, body),
+  );
+}
+
+async function markedNote(client, path, marker) {
   const notes = await listNotes(client, path);
-  const canonical = notes.filter((note) => firstLine(text(note.body, 'note body')) === marker);
-  if (canonical.length > 1) {
+  const matches = notes.filter((note) => firstLine(text(note.body, 'note body')) === marker);
+  if (matches.length > 1) {
     throw new ForgeFailure('conflict', 'Multiple GitLab notes carry the canonical marker');
   }
+  return matches[0];
+}
 
-  const previous = canonical[0];
+async function upsertMarkedNote(client, subject, marker, body) {
+  const { path, record } = await readSubject(client, subject);
+  const previous = await markedNote(client, path, marker);
   if (previous?.body === body) {
     return applied(subject.ref, false, { workitem: record, comment: noteRecord(record, previous) });
   }
@@ -192,8 +203,8 @@ export async function upsertGitLabNote(client, subject, marker, body) {
   const leaveBehind = 'a note on the GitLab item may have changed';
   return readBack(leaveBehind, async () => {
     const writtenId = id(written.id);
-    const note = await client.get(notesPath + '/' + writtenId);
-    if (note.id !== writtenId || (previous && writtenId !== previous.id) || note.body !== body) {
+    const note = await markedNote(client, path, marker);
+    if (note?.id !== writtenId || (previous && writtenId !== previous.id) || note.body !== body) {
       throw invalid('GitLab note read-back did not match the requested body');
     }
     return applied(subject.ref, true, { workitem: record, comment: noteRecord(record, note) });
@@ -211,7 +222,8 @@ async function viewIssue(client, { ref }) {
   };
 }
 
-async function createIssue(client, { repo, title, marker, body }) {
+async function createIssue(client, request) {
+  const { repo, marker, body } = request;
   if (!marker || /[\r\n]/.test(marker) || typeof body !== 'string' || firstLine(body) !== marker) {
     throw new ForgeFailure(
       'invalid_request',
@@ -220,17 +232,27 @@ async function createIssue(client, { repo, title, marker, body }) {
   }
   assertLiteralGitLabText(body);
   const path = client.project(repo) + '/issues';
-  // An HTML marker in Markdown is not reliably indexed by GitLab search.
-  const issues = await client.list(path, { scope: 'all', state: 'all' });
+  return withMarkerLock(client, repo, path, marker, () => createMarkedIssue(client, path, request));
+}
+
+function markedIssue(issues, marker) {
   const matches = issues.filter(
     (issue) => firstLine(text(description(issue), 'issue description')) === marker,
   );
   if (matches.length > 1) {
     throw new ForgeFailure('conflict', 'Multiple GitLab issues carry the canonical marker');
   }
-  const read = async (issue, changed) => {
-    const ref = { repo, number: id(issue.iid) };
-    const { item, record } = await readSubject(client, { kind: 'issue', ref });
+  return matches[0];
+}
+
+async function createMarkedIssue(client, path, { repo, title, marker, body }) {
+  // An HTML marker in Markdown is not reliably indexed by GitLab search.
+  const query = { scope: 'all', state: 'all', order_by: 'created_at', sort: 'desc' };
+  const issues = await client.list(path, query);
+  const previous = markedIssue(issues, marker);
+  const evidence = (item, number, changed) => {
+    const ref = { repo, number };
+    const record = subjectRecord({ kind: 'issue', ref }, item);
     const observedBody = text(description(item), 'issue description');
     const observedTitle = text(item.title, 'issue title');
     if (
@@ -250,11 +272,26 @@ async function createIssue(client, { repo, title, marker, body }) {
     });
   };
 
-  if (matches.length === 1) return read(matches[0], false);
+  if (previous) {
+    const number = id(previous.iid);
+    return evidence(await client.get(path + '/' + number), number, false);
+  }
   const created = await client.write('POST', path, { title, description: body });
-  return readBack('a GitLab issue carrying the canonical marker may exist', () =>
-    read(created, true),
-  );
+  return readBack('a GitLab issue carrying the canonical marker may exist', async () => {
+    const number = id(created.iid);
+    // An older issue can acquire the same marker while we create this one.
+    // Read changes since the server's pre-write timestamp (inclusive).
+    const since = issues[0]?.created_at;
+    const recent = await client.list(path, {
+      ...query,
+      ...(Number.isFinite(Date.parse(since)) && Date.parse(since) <= Date.parse(created.created_at)
+        ? { updated_after: since }
+        : {}),
+    });
+    const observed = markedIssue(recent, marker);
+    if (!observed) throw invalid('GitLab did not return the newly created marked issue');
+    return evidence(observed, number, true);
+  });
 }
 
 async function editIssueBody(client, { ref, body }) {

@@ -79,7 +79,7 @@ The tests exercise mocked GitLab responses and a loopback HTTP server.
 
 ## Platform behavior
 
-The commit-specific MR check behavior below applies to
+The marker coordination and commit-specific MR check behavior below apply to
 builds from this source checkout after v0.1.2.
 
 GitLab merge requests implement Archon's pull request operations. The plugin enforces
@@ -100,6 +100,13 @@ reason in a verified note tied to the closing actor and timestamp. GitLab can ex
 Quick Actions in submitted Markdown. Operations that only accept text reject
 such lines before sending the text. Notes that GitLab would normalize are refused
 before submission to preserve Archon's exact content verification.
+
+Concurrent plugin processes sharing a user home coordinate issue creation
+and marked comments through SQLite locks in
+`~/.cache/archon-forge-gitlab/marker-locks`. The directory must be writable.
+Workers on separate machines or with separate homes
+can still race. If verification reports duplicate markers, inspect the matching
+issues or notes before retrying.
 
 For CI, GitLab does not report a per-job required-check allowlist. The plugin
 reports the GitLab pipeline rollup and job states. A successful merged-results

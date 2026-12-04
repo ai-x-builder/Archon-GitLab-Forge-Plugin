@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ForgeFailure, GitLabClient } from '../src/client.js';
 import { issueHandlers } from '../src/issues.js';
@@ -96,6 +98,134 @@ test('creates an issue once and independently verifies its marked description', 
   });
   expect(await call(client, 'workitem.create', args)).toMatchObject({ changed: false });
   expect(posts).toBe(1);
+});
+
+for (const op of ['workitem.create', 'workitem.comment.upsert']) {
+  test(op + ' creates one marked record across two plugin processes', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'archon-gitlab-marker-'));
+    const creatingIssue = op === 'workitem.create';
+    const collection = creatingIssue ? issuesPath : notesPath;
+    const stored = [];
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname.toLowerCase();
+        const localIssue = (fields) =>
+          issueData({ web_url: webUrl.replace(repo.host, '127.0.0.1'), ...fields });
+        if (path === collection.toLowerCase()) {
+          if (request.method === 'GET') {
+            // Hold the first empty snapshot open so an unlocked competitor can
+            // also receive it, even if the subprocesses start slightly apart.
+            const result = Response.json(stored);
+            if (!stored.length) await Bun.sleep(200);
+            return result;
+          }
+          if (request.method === 'POST') {
+            const payload = await request.json();
+            const row = creatingIssue ? localIssue(payload) : { id: stored.length + 1, ...payload };
+            stored.push(row);
+            return Response.json(row, { status: 201 });
+          }
+        }
+        if (path === itemPath.toLowerCase()) {
+          return Response.json(creatingIssue && stored.length ? stored[0] : localIssue({}));
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const marker = '<!-- concurrent -->';
+    async function run(alias) {
+      const host = '127.0.0.1';
+      const target = alias
+        ? { host: host + ':443', hostClaim: true, path: repo.path.toUpperCase() }
+        : { host, path: repo.path };
+      const args = creatingIssue
+        ? { repo: target, title: 'Problem' }
+        : { subject: { kind: 'issue', ref: { repo: target, number: 17 } } };
+      const executable = resolve(
+        import.meta.dir,
+        '../dist/archon-forge-gitlab' + (process.platform === 'win32' ? '.exe' : ''),
+      );
+      const command = [executable, '--host', host, '--api-origin', server.url.origin, 'op', op];
+      const request = { op, operationId: 'create', marker, body: marker, ...args };
+      const child = Bun.spawn(command, {
+        env: { ...process.env, HOME: directory, USERPROFILE: directory, ARCHON_FORGE_TOKEN: 'test' },
+        stdin: new Blob([JSON.stringify(request)]),
+        stdout: 'pipe',
+      });
+      const answer = await new Response(child.stdout).json();
+      expect(await child.exited).toBe(0);
+      expect(answer.ok).toBe(true);
+      return answer.result.value.changed;
+    }
+    try {
+      const changed = await Promise.all([run(false), run(true)]);
+      expect(changed.sort()).toEqual([false, true]);
+      expect(stored).toHaveLength(1);
+    } finally {
+      server.stop(true);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test(op + ' reports a duplicate from a concurrent remote writer during read-back', async () => {
+    const marker = '<!-- duplicate -->';
+    const creatingIssue = op === 'workitem.create';
+    const collection = creatingIssue ? issuesPath : notesPath;
+    const createdAt = '2026-01-01T00:00:02Z';
+    const newest = issueData({ created_at: '2026-01-01T00:00:01Z' });
+    const older = issueData({ iid: 16, created_at: '2025-05-01T00:00:00Z' });
+    const created = creatingIssue
+      ? issueData({ iid: 18, created_at: createdAt, description: marker })
+      : { id: 18, body: marker };
+    let posts = 0;
+    const client = fixture((method, url) => {
+      if (url.pathname === collection) {
+        if (method === 'POST') {
+          posts++;
+          return created;
+        }
+        if (posts) {
+          if (creatingIssue) {
+            expect(url.searchParams.get('updated_after')).toBe(newest.created_at);
+            return [created, { ...older, description: marker, updated_at: createdAt }];
+          }
+          return [created, { ...created, id: 19 }];
+        }
+        return creatingIssue ? [newest, older] : [];
+      }
+      if (url.pathname === itemPath) return issueData();
+      throw new Error('Unexpected API request');
+    });
+    const args = creatingIssue ? { repo, title: 'Problem' } : { subject: issue };
+    await expect(call(client, op, { marker, body: marker, ...args })).rejects.toMatchObject({
+      kind: 'conflict',
+      outcome: 'verification_failed',
+    });
+    expect(posts).toBe(1);
+  });
+}
+
+test('editing a marked note reports a concurrent duplicate even if the edit was applied', async () => {
+  const marker = '<!-- edited -->';
+  const note = { id: 18, body: marker + '\nBefore' };
+  const notes = [note];
+  const client = fixture((method, url, body) => {
+    if (url.pathname === itemPath && method === 'GET') return issueData();
+    if (url.pathname === notesPath && method === 'GET') return notes;
+    if (url.pathname === notesPath + '/18' && method === 'PUT') {
+      note.body = body.body;
+      notes.push({ id: 19, body: marker });
+      return note;
+    }
+    if (url.pathname === notesPath + '/18' && method === 'GET') return note;
+    throw new Error('Unexpected API request');
+  });
+  await expect(call(client, 'workitem.comment.upsert', {
+    subject: issue, marker, body: marker + '\nAfter',
+  })).rejects.toMatchObject({ kind: 'conflict', outcome: 'verification_failed' });
+  expect(note.body).toBe(marker + '\nAfter');
 });
 
 test('applies label deltas without overwriting concurrent labels', async () => {
