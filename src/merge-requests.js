@@ -479,6 +479,32 @@ function exactChangeCount(value) {
   return count;
 }
 
+async function readDiffFiles(client, ref, before, expectedCount) {
+  const path = targetPath(client, ref);
+  try {
+    return await client.list(`${path}/diffs`);
+  } catch (error) {
+    if (!(error instanceof ForgeFailure && error.status === 404)) throw error;
+  }
+  const snapshot = await client.get(`${path}/changes`);
+  requireResponse(
+    snapshot?.iid === ref.number,
+    'GitLab returned changes for a different merge request',
+  );
+  responseUrl(ref, snapshot);
+  requireResponse(
+    snapshot.sha === before.sha &&
+      snapshot.diff_refs?.head_sha === before.sha &&
+      snapshot.diff_refs.base_sha === before.diff_refs.base_sha &&
+      snapshot.diff_refs.start_sha === before.diff_refs.start_sha &&
+      (snapshot.overflow === undefined || snapshot.overflow === false) &&
+      exactChangeCount(snapshot.changes_count) === expectedCount &&
+      Array.isArray(snapshot.changes),
+    'GitLab returned an incomplete or stale merge request change list',
+  );
+  return snapshot.changes;
+}
+
 async function files(client, { ref }) {
   const before = await readMergeRequest(client, ref);
   const expectedCount = exactChangeCount(before.changes_count);
@@ -491,7 +517,7 @@ async function files(client, { ref }) {
       nonempty(before.diff_refs?.start_sha),
     'GitLab has not prepared a diff for the merge request head',
   );
-  const listed = (await client.list(`${targetPath(client, ref)}/diffs`)).map(diffFile);
+  const listed = (await readDiffFiles(client, ref, before, expectedCount)).map(diffFile);
   const after = await readMergeRequest(client, ref);
   if (
     after.sha !== head ||

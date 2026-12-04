@@ -41,6 +41,10 @@ function fakeClient(get, list, mutate) {
   };
 }
 
+function missingDiffsRoute() {
+  throw new ForgeFailure('not_found', 'Missing diffs route', 'refused', { status: 404 });
+}
+
 describe('GitLab merge requests', () => {
   test('a qualified any-state lookup reads the newest match and excludes fork heads', async () => {
     const older = {
@@ -295,6 +299,42 @@ describe('GitLab merge requests', () => {
       message: 'GitLab returned an incomplete merge request diff',
     });
   });
+
+  test('reads every changed file on GitLab versions without the paginated diffs route', async () => {
+    const snapshot = { ...defaults, changes_count: '1' };
+    const changes = [{ old_path: 'main.js', new_path: 'main.js', diff: '@@ change' }];
+    const client = fakeClient(
+      (path) => {
+        if (path === mrPath) return snapshot;
+        expect(path).toBe(mrPath + '/changes');
+        return { ...snapshot, changes };
+      },
+      missingDiffsRoute,
+    );
+    expect((await handlers['pr.files'](client, { ref })).files).toEqual([
+      { path: 'main.js', previous_path: null, status: 'modified', patch: '@@ change' },
+    ]);
+  });
+
+  for (const [reason, changed] of [
+    ['truncation', { overflow: true }],
+    ['an omitted file', { changes: [] }],
+    ['a different diff version', { diff_refs: { ...defaults.diff_refs, start_sha: mergeSha } }],
+    ['a different MR', { iid: 99 }],
+  ]) {
+    test(`rejects fallback changes with ${reason}`, async () => {
+      const snapshot = { ...defaults, changes_count: '1' };
+      const client = fakeClient(
+        (path) => path === mrPath
+          ? snapshot
+          : { ...snapshot, changes: [{ old_path: 'a', new_path: 'a' }], ...changed },
+        missingDiffsRoute,
+      );
+      await expect(handlers['pr.files'](client, { ref })).rejects.toMatchObject({
+        kind: 'invalid_response',
+      });
+    });
+  }
 
   test('compares from the head to the current target-branch SHA', async () => {
     const client = fakeClient((path, query) => {
