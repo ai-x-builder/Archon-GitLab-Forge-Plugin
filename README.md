@@ -6,11 +6,11 @@ configured self-managed instances.
 
 ## Install for GitLab.com
 
-The [v0.1.2 release](https://github.com/ai-x-builder/Archon-GitLab-Forge-Plugin/releases/tag/v0.1.2)
-provides macOS binaries for Apple Silicon and Intel. With Archon installed, run:
+Archon can install the macOS binary for Apple Silicon or Intel from the
+[v0.1.3 release](https://github.com/ai-x-builder/Archon-GitLab-Forge-Plugin/releases/tag/v0.1.3).
 
 ```sh
-archon plugin add ai-x-builder/Archon-GitLab-Forge-Plugin@v0.1.2
+archon plugin add ai-x-builder/Archon-GitLab-Forge-Plugin@v0.1.3
 archon forge metadata --data '{"host":"gitlab.com"}' --json
 ```
 
@@ -66,7 +66,7 @@ Keep the two checkouts alongside each other:
 git clone https://github.com/coleam00/Archon.git Archon
 git -C Archon checkout f9543df488651ac0beeac1a6122c5ff83c6b47f8
 (cd Archon && bun install)
-git clone --branch v0.1.2 https://github.com/ai-x-builder/Archon-GitLab-Forge-Plugin.git
+git clone --branch v0.1.3 https://github.com/ai-x-builder/Archon-GitLab-Forge-Plugin.git
 cd Archon-GitLab-Forge-Plugin
 bun run build
 bun run test
@@ -78,9 +78,6 @@ writes `dist/archon-forge-gitlab` (`.exe` on Windows). The executable runs stand
 The tests exercise mocked GitLab responses and a loopback HTTP server.
 
 ## Platform behavior
-
-The marker coordination and commit-specific MR check behavior below apply to
-builds from this source checkout after v0.1.2.
 
 GitLab merge requests implement Archon's pull request operations. The plugin enforces
 the requested source head SHA via GitLab's merge API. It refuses conditions that need
@@ -123,6 +120,11 @@ pipeline on a synthetic commit does not certify the MR's source head.
 On hosts that forward the optional `checks.state.revision`, supplying a full SHA
 reads CI for that commit. Omitting it selects the current MR head. With the
 documented Archon baseline `f9543df48`, use `checks.commit` to read a specific SHA.
+
+When a job with `allow_failure: true` fails or is canceled, the plugin reports
+a neutral result with `rerun: null`. For an MR's current head, `checks.state`
+offers retries for blocking jobs in the target project that failed or were
+canceled and are still unarchived.
 
 ## References
 
