@@ -86,6 +86,30 @@ test('reads exact MR CI, classifies optional failures and deduplicates native jo
   expect(calls.find((call) => call.path === statusesPath).query).toEqual({ ref: 'feature' });
 });
 
+test.each(['failed', 'canceled'])('only blocking %s jobs offer an actionable retry', async (status) => {
+  const { client, calls } = fixture({
+    [jobsPath]: [
+      { ...failed, status },
+      { ...failed, id: 49, name: 'optional', status, allow_failure: true },
+    ],
+  });
+  const { units } = await checkHandlers['checks.state'](client, { ref });
+  const optional = units.find((item) => item.unit.id === 'job:49');
+  expect(optional).toMatchObject({ state: 'green', result: 'neutral', rerun: null });
+
+  const blocking = units.find((item) => item.unit.id === 'job:51');
+  expect(blocking).toMatchObject({ state: 'red', rerun: { attempt: 51 } });
+  const { unit, rerun } = blocking;
+  const result = await checkHandlers['checks.rerun'](client, { ref, revision, units: [{ unit, rerun }] });
+  expect(result).toMatchObject({
+    outcome: 'applied',
+    units: [{ unit, rerun: { id: rerun.id, attempt: 52 } }],
+  });
+  expect(calls.filter((call) => call.method === 'POST')).toEqual([
+    { method: 'POST', path: `${project}/jobs/51/retry` },
+  ]);
+});
+
 test('checks.commit reports the SHA obtained from the default branch', async () => {
   const { client, calls } = fixture({
     [project]: { default_branch: 'release/main' },

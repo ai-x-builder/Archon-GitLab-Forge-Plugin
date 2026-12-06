@@ -110,17 +110,17 @@ function jobIdentity(job, pipelineId, revision) {
 function jobUnit(job, pipelineId, revision) {
   const { id, group } = jobIdentity(job, pipelineId, revision);
   const external = job.stage === 'external';
+  const observation = unitStatus(job.status, job.allow_failure === true);
+  const canRetry =
+    !external && job.archived !== true && observation.state === 'red' && retryable.has(job.status);
   return {
     unit: {
       kind: external ? 'commit_status' : 'check',
       id: `${external ? 'status' : 'job'}:${id}`,
       name: job.name,
     },
-    ...unitStatus(job.status, job.allow_failure === true),
-    rerun:
-      external || job.archived === true || !retryable.has(job.status)
-        ? null
-        : { id: group, attempt: id },
+    ...observation,
+    rerun: canRetry ? { id: group, attempt: id } : null,
   };
 }
 
